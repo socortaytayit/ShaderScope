@@ -466,12 +466,11 @@ COLORREF VendorColor(unsigned vendor) {
 
 void PaintHeader(HDC dc, const RECT& client) {
     RECT hr{0, 0, client.right, HeaderHeight()};
+    // 16-bit colour channels for GradientFill (avoids GetRValue's narrowing casts).
+    const auto ch = [](COLORREF c, int shift) { return static_cast<COLOR16>(((c >> shift) & 0xFFu) << 8); };
     TRIVERTEX v[2] = {
-        {0, 0, static_cast<COLOR16>(GetRValue(kHeaderTop) << 8), static_cast<COLOR16>(GetGValue(kHeaderTop) << 8),
-         static_cast<COLOR16>(GetBValue(kHeaderTop) << 8), 0xFF00},
-        {hr.right, hr.bottom, static_cast<COLOR16>(GetRValue(kHeaderBottom) << 8),
-         static_cast<COLOR16>(GetGValue(kHeaderBottom) << 8), static_cast<COLOR16>(GetBValue(kHeaderBottom) << 8),
-         0xFF00},
+        {0, 0, ch(kHeaderTop, 0), ch(kHeaderTop, 8), ch(kHeaderTop, 16), 0xFF00},
+        {hr.right, hr.bottom, ch(kHeaderBottom, 0), ch(kHeaderBottom, 8), ch(kHeaderBottom, 16), 0xFF00},
     };
     GRADIENT_RECT gr{0, 1};
     GradientFill(dc, v, 2, &gr, 1, GRADIENT_FILL_RECT_V);

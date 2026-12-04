@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ShaderScope VERSION 1.0.0 LANGUAGES CXX RC)
+project(ShaderScope VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +23,8 @@ add_test(NAME format COMMAND shaderscope_tests)
 if(SHADERSCOPE_TESTS_ONLY)
     return()
 endif()
+
+enable_language(RC) # Windows resource compiler (icon, manifest, version info)
 
 # ---------------------------------------------------------------------------------------
 # DirectX 12 Agility SDK 1.621 (Shader Model 6.10), from nuget.org, hash-checked.
