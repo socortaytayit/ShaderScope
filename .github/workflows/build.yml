@@ -49,7 +49,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "--report exited with $($p.ExitCode)" }
           $r = Get-Content report.txt -Raw
           Write-Host $r
-          foreach ($s in 'ShaderScope 1.1.0', '==== Graphics Card ====', '==== Sensors ====',
+          foreach ($s in 'ShaderScope 1.1.1', '==== Graphics Card ====', '==== Sensors ====',
                          '==== DirectX 12 ====', '==== Shader Model ====', '==== Video ====',
                          '==== DirectX 11 ====', '==== Displays ====', 'Highest shader model',
                          'Shader Model 6.10', 'Agility SDK, bundled') {
@@ -58,7 +58,7 @@ jobs:
 
       - name: "Test: benchmarks run (tensor/DirectML, FP32, bandwidth, N-body)"
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           $p = Start-Process -FilePath dist/ShaderScope/ShaderScope.exe `
                  -ArgumentList '--benchmark', "$PWD\benchmark.txt", '--include-software' -Wait -PassThru
@@ -74,7 +74,7 @@ jobs:
 
       - name: "Test: screenshots of every tab (--capture, with benchmark)"
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           $p = Start-Process -FilePath dist/ShaderScope/ShaderScope.exe `
                  -ArgumentList '--capture', "$PWD\screenshots", '--include-software', '--with-benchmark' -Wait -PassThru

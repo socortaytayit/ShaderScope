@@ -49,8 +49,10 @@ using DMLCreateDeviceFn = HRESULT(WINAPI*)(ID3D12Device*, DML_CREATE_DEVICE_FLAG
 using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR,
                                      LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-constexpr double kTargetSeconds = 0.35;  // measured time per test
-constexpr double kMaxSubmission = 0.25;  // keep each GPU submission far below the 2 s TDR
+constexpr double kTargetSeconds = 3.0;   // sustained GPU time measured per test
+constexpr double kWarmupSeconds = 3.0;   // load before measuring, so the GPU reaches boost clocks
+constexpr double kChunkSeconds = 0.2;    // one GPU submission: far below the 2 s Windows TDR
+constexpr int kMaxChunks = 500;
 
 template <class F>
 F LoadProc(HMODULE m, const char* name) {
@@ -172,12 +174,66 @@ struct Gpu12 {
     }
 };
 
-struct DmlGemm {
+
+// Throughput over many short GPU submissions: total work / total GPU time, plus the
+// spread between submissions so the user can see how stable the number is.
+struct Sustained {
+    double rate = 0;      // work units per second
+    double spreadPct = 0; // relative standard deviation between submissions
+    int samples = 0;
+    double seconds = 0;
+};
+
+// chunk() runs one submission and returns {seconds, work}; seconds <= 0 means failure.
+template <class Chunk>
+bool Sustain(Chunk&& chunk, double target, const std::atomic<bool>& cancel, Sustained& out) {
+    std::vector<double> rates;
+    double total = 0;
+    double work = 0;
+    while (total < target && static_cast<int>(rates.size()) < kMaxChunks && !cancel.load()) {
+        const auto [t, w] = chunk();
+        if (t <= 0) {
+            return false;
+        }
+        rates.push_back(w / t);
+        total += t;
+        work += w;
+    }
+    if (rates.empty() || total <= 0) {
+        return false;
+    }
+    double mean = 0;
+    for (double r : rates) {
+        mean += r;
+    }
+    mean /= static_cast<double>(rates.size());
+    double var = 0;
+    for (double r : rates) {
+        var += (r - mean) * (r - mean);
+    }
+    var /= static_cast<double>(rates.size());
+    out.rate = work / total;
+    out.spreadPct = mean > 0 ? std::sqrt(var) / mean * 100.0 : 0;
+    out.samples = static_cast<int>(rates.size());
+    out.seconds = total;
+    return true;
+}
+
+std::string SustainedDetail(const Sustained& s) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.1f s, %d runs, \xC2\xB1%.1f%%", s.seconds, s.samples, s.spreadPct);
+    return buf;
+}
+
+// ---------------------------------------------------------------------------------------
+// DirectML GEMM: set up once, then time any number of submissions.
+// ---------------------------------------------------------------------------------------
+struct DmlLibrary {
     HMODULE module = nullptr;
     DMLCreateDeviceFn create = nullptr;
     std::string version;
 
-    DmlGemm() {
+    DmlLibrary() {
         const std::wstring path = ExeDir() + L"DirectML.dll";
         module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (module == nullptr) {
@@ -188,27 +244,36 @@ struct DmlGemm {
         }
         create = LoadProc<DMLCreateDeviceFn>(module, "DMLCreateDevice");
     }
-    ~DmlGemm() {
+    ~DmlLibrary() {
         if (module != nullptr) {
             FreeLibrary(module);
         }
     }
+    DmlLibrary(const DmlLibrary&) = delete;
+    DmlLibrary& operator=(const DmlLibrary&) = delete;
+};
 
-    // Runs `runs` back-to-back n x n x n GEMMs and returns GPU seconds (or < 0 on failure).
-    double Run(Gpu12& g, bool fp16, UINT n, UINT runs) {
-        ComPtr<IDMLDevice> dml;
-        if (create == nullptr || FAILED(create(g.dev.Get(), DML_CREATE_DEVICE_FLAG_NONE, kIID_IDMLDevice, dml.PutVoid()))) {
-            return -1;
+class GemmSession {
+public:
+    GemmSession(Gpu12& g, DmlLibrary& lib) : g_(g), lib_(lib) {}
+
+    bool Init(bool fp16, UINT n) {
+        n_ = n;
+        if (lib_.create == nullptr ||
+            FAILED(lib_.create(g_.dev.Get(), DML_CREATE_DEVICE_FLAG_NONE, kIID_IDMLDevice, dml_.PutVoid()))) {
+            return false;
         }
         const UINT elem = fp16 ? 2 : 4;
-        const UINT sizes[4] = {1, 1, n, n};
-        DML_BUFFER_TENSOR_DESC bt{};
-        bt.DataType = fp16 ? DML_TENSOR_DATA_TYPE_FLOAT16 : DML_TENSOR_DATA_TYPE_FLOAT32;
-        bt.Flags = DML_TENSOR_FLAG_NONE;
-        bt.DimensionCount = 4;
-        bt.Sizes = sizes;
-        bt.TotalTensorSizeInBytes = static_cast<UINT64>(n) * n * elem;
-        DML_TENSOR_DESC td{DML_TENSOR_TYPE_BUFFER, &bt};
+        sizes_[0] = 1;
+        sizes_[1] = 1;
+        sizes_[2] = n;
+        sizes_[3] = n;
+        bt_.DataType = fp16 ? DML_TENSOR_DATA_TYPE_FLOAT16 : DML_TENSOR_DATA_TYPE_FLOAT32;
+        bt_.Flags = DML_TENSOR_FLAG_NONE;
+        bt_.DimensionCount = 4;
+        bt_.Sizes = sizes_;
+        bt_.TotalTensorSizeInBytes = static_cast<UINT64>(n) * n * elem;
+        DML_TENSOR_DESC td{DML_TENSOR_TYPE_BUFFER, &bt_};
         DML_GEMM_OPERATOR_DESC gemm{};
         gemm.ATensor = &td;
         gemm.BTensor = &td;
@@ -219,159 +284,174 @@ struct DmlGemm {
         gemm.Alpha = 1.0f;
         gemm.Beta = 0.0f;
         DML_OPERATOR_DESC od{DML_OPERATOR_GEMM, &gemm};
-
         ComPtr<IDMLOperator> op;
-        ComPtr<IDMLCompiledOperator> compiled;
         ComPtr<IDMLOperatorInitializer> init;
-        const DML_EXECUTION_FLAGS flags = fp16 ? DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION
-                                               : DML_EXECUTION_FLAG_NONE;
-        if (FAILED(dml->CreateOperator(&od, kIID_IDMLOperator, op.PutVoid())) ||
-            FAILED(dml->CompileOperator(op.Get(), flags, kIID_IDMLCompiledOperator, compiled.PutVoid()))) {
-            return -1;
+        const DML_EXECUTION_FLAGS flags =
+            fp16 ? DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION : DML_EXECUTION_FLAG_NONE;
+        if (FAILED(dml_->CreateOperator(&od, kIID_IDMLOperator, op.PutVoid())) ||
+            FAILED(dml_->CompileOperator(op.Get(), flags, kIID_IDMLCompiledOperator, compiled_.PutVoid()))) {
+            return false;
         }
-        IDMLCompiledOperator* ops[] = {compiled.Get()};
-        if (FAILED(dml->CreateOperatorInitializer(1, ops, kIID_IDMLOperatorInitializer, init.PutVoid()))) {
-            return -1;
+        IDMLCompiledOperator* ops[] = {compiled_.Get()};
+        if (FAILED(dml_->CreateOperatorInitializer(1, ops, kIID_IDMLOperatorInitializer, init.PutVoid()))) {
+            return false;
         }
         const DML_BINDING_PROPERTIES ip = init->GetBindingProperties();
-        const DML_BINDING_PROPERTIES ep = compiled->GetBindingProperties();
-        const UINT descriptors = std::max(ip.RequiredDescriptorCount, ep.RequiredDescriptorCount);
-
+        exec_ = compiled_->GetBindingProperties();
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = std::max(descriptors, 1u);
+        hd.NumDescriptors = std::max({ip.RequiredDescriptorCount, exec_.RequiredDescriptorCount, 1u});
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        ComPtr<ID3D12DescriptorHeap> heap;
-        if (FAILED(g.dev->CreateDescriptorHeap(&hd, IID_ID3D12DescriptorHeap, heap.PutVoid()))) {
-            return -1;
+        if (FAILED(g_.dev->CreateDescriptorHeap(&hd, IID_ID3D12DescriptorHeap, heap_.PutVoid()))) {
+            return false;
         }
         const auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const auto st = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        const UINT64 bytes = bt.TotalTensorSizeInBytes;
-        ComPtr<ID3D12Resource> a = g.Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, uav, st);
-        ComPtr<ID3D12Resource> b = g.Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, uav, st);
-        ComPtr<ID3D12Resource> c = g.Buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, uav, st);
-        const UINT64 tempSize = std::max(ip.TemporaryResourceSize, ep.TemporaryResourceSize);
-        ComPtr<ID3D12Resource> temp, persist;
-        if (tempSize > 0) {
-            temp = g.Buffer(tempSize, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        bytes_ = bt_.TotalTensorSizeInBytes;
+        a_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        b_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        c_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        tempSize_ = std::max(ip.TemporaryResourceSize, exec_.TemporaryResourceSize);
+        if (tempSize_ > 0) {
+            temp_ = g_.Buffer(tempSize_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
         }
-        if (ep.PersistentResourceSize > 0) {
-            persist = g.Buffer(ep.PersistentResourceSize, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        if (exec_.PersistentResourceSize > 0) {
+            persist_ = g_.Buffer(exec_.PersistentResourceSize, D3D12_HEAP_TYPE_DEFAULT, uav, st);
         }
-        if (!a || !b || !c || (tempSize > 0 && !temp) || (ep.PersistentResourceSize > 0 && !persist)) {
-            return -1;
+        if (!a_ || !b_ || !c_ || (tempSize_ > 0 && !temp_) || (exec_.PersistentResourceSize > 0 && !persist_)) {
+            return false;
         }
-
-        DML_BINDING_TABLE_DESC tdesc{};
-        tdesc.Dispatchable = init.Get();
+        tdesc_.Dispatchable = init.Get();
         // d3d12.h returns these by value for MSVC and through an out-parameter for other
         // Windows compilers (the real ABI); follow the header's own condition.
 #if defined(_MSC_VER) || !defined(_WIN32)
-        tdesc.CPUDescriptorHandle = heap->GetCPUDescriptorHandleForHeapStart();
-        tdesc.GPUDescriptorHandle = heap->GetGPUDescriptorHandleForHeapStart();
+        tdesc_.CPUDescriptorHandle = heap_->GetCPUDescriptorHandleForHeapStart();
+        tdesc_.GPUDescriptorHandle = heap_->GetGPUDescriptorHandleForHeapStart();
 #else
-        heap->GetCPUDescriptorHandleForHeapStart(&tdesc.CPUDescriptorHandle);
-        heap->GetGPUDescriptorHandleForHeapStart(&tdesc.GPUDescriptorHandle);
+        heap_->GetCPUDescriptorHandleForHeapStart(&tdesc_.CPUDescriptorHandle);
+        heap_->GetGPUDescriptorHandleForHeapStart(&tdesc_.GPUDescriptorHandle);
 #endif
-        tdesc.SizeInDescriptors = hd.NumDescriptors;
-        ComPtr<IDMLBindingTable> table;
-        ComPtr<IDMLCommandRecorder> rec;
-        if (FAILED(dml->CreateBindingTable(&tdesc, kIID_IDMLBindingTable, table.PutVoid())) ||
-            FAILED(dml->CreateCommandRecorder(kIID_IDMLCommandRecorder, rec.PutVoid()))) {
-            return -1;
+        tdesc_.SizeInDescriptors = hd.NumDescriptors;
+        if (FAILED(dml_->CreateBindingTable(&tdesc_, kIID_IDMLBindingTable, table_.PutVoid())) ||
+            FAILED(dml_->CreateCommandRecorder(kIID_IDMLCommandRecorder, rec_.PutVoid()))) {
+            return false;
         }
-        const auto bufBinding = [](ID3D12Resource* r, UINT64 size) {
-            return DML_BUFFER_BINDING{r, 0, size};
-        };
-        DML_BUFFER_BINDING tempB = bufBinding(temp.Get(), tempSize);
-        DML_BUFFER_BINDING persistB = bufBinding(persist.Get(), ep.PersistentResourceSize);
-        DML_BINDING_DESC tempD{DML_BINDING_TYPE_BUFFER, &tempB};
-        DML_BINDING_DESC persistD{DML_BINDING_TYPE_BUFFER, &persistB};
-
-        // Initialize the operator.
+        tempB_ = DML_BUFFER_BINDING{temp_.Get(), 0, tempSize_};
+        persistB_ = DML_BUFFER_BINDING{persist_.Get(), 0, exec_.PersistentResourceSize};
+        DML_BINDING_DESC tempD{DML_BINDING_TYPE_BUFFER, &tempB_};
+        DML_BINDING_DESC persistD{DML_BINDING_TYPE_BUFFER, &persistB_};
         if (ip.TemporaryResourceSize > 0) {
-            table->BindTemporaryResource(&tempD);
+            table_->BindTemporaryResource(&tempD);
         }
-        if (ep.PersistentResourceSize > 0) {
-            table->BindOutputs(1, &persistD);
+        if (exec_.PersistentResourceSize > 0) {
+            table_->BindOutputs(1, &persistD);
         }
-        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
-        if (!g.Begin()) {
-            return -1;
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        if (!g_.Begin()) {
+            return false;
         }
-        g.list->SetDescriptorHeaps(1, heaps);
-        rec->RecordDispatch(g.list.Get(), init.Get(), table.Get());
-        if (!g.SubmitAndWait()) {
-            return -1;
+        g_.list->SetDescriptorHeaps(1, heaps);
+        rec_->RecordDispatch(g_.list.Get(), init.Get(), table_.Get());
+        if (!g_.SubmitAndWait()) {
+            return false;
         }
-
-        // Execute: runs GEMMs between two timestamps.
-        tdesc.Dispatchable = compiled.Get();
-        if (FAILED(table->Reset(&tdesc))) {
-            return -1;
+        // Bind for execution once; the table stays valid for every timed submission.
+        tdesc_.Dispatchable = compiled_.Get();
+        if (FAILED(table_->Reset(&tdesc_))) {
+            return false;
         }
-        DML_BUFFER_BINDING ab = bufBinding(a.Get(), bytes);
-        DML_BUFFER_BINDING bb = bufBinding(b.Get(), bytes);
-        DML_BUFFER_BINDING cb = bufBinding(c.Get(), bytes);
-        DML_BINDING_DESC inputs[3] = {{DML_BINDING_TYPE_BUFFER, &ab}, {DML_BINDING_TYPE_BUFFER, &bb},
+        ab_ = DML_BUFFER_BINDING{a_.Get(), 0, bytes_};
+        bb_ = DML_BUFFER_BINDING{b_.Get(), 0, bytes_};
+        cb_ = DML_BUFFER_BINDING{c_.Get(), 0, bytes_};
+        DML_BINDING_DESC inputs[3] = {{DML_BINDING_TYPE_BUFFER, &ab_}, {DML_BINDING_TYPE_BUFFER, &bb_},
                                       {DML_BINDING_TYPE_NONE, nullptr}};
-        DML_BINDING_DESC output{DML_BINDING_TYPE_BUFFER, &cb};
-        table->BindInputs(3, inputs);
-        table->BindOutputs(1, &output);
-        if (ep.TemporaryResourceSize > 0) {
-            table->BindTemporaryResource(&tempD);
+        DML_BINDING_DESC output{DML_BINDING_TYPE_BUFFER, &cb_};
+        table_->BindInputs(3, inputs);
+        table_->BindOutputs(1, &output);
+        if (exec_.TemporaryResourceSize > 0) {
+            table_->BindTemporaryResource(&tempD);
         }
-        if (ep.PersistentResourceSize > 0) {
-            table->BindPersistentResource(&persistD);
+        if (exec_.PersistentResourceSize > 0) {
+            table_->BindPersistentResource(&persistD);
         }
-        if (!g.Begin()) {
+        return Time(1) > 0; // warm-up
+    }
+
+    // GPU seconds for `runs` back-to-back GEMMs (or < 0).
+    double Time(UINT runs) {
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        if (!g_.Begin()) {
             return -1;
         }
-        g.list->SetDescriptorHeaps(1, heaps);
+        g_.list->SetDescriptorHeaps(1, heaps);
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        rec->RecordDispatch(g.list.Get(), compiled.Get(), table.Get()); // warm-up
-        g.list->ResourceBarrier(1, &barrier);
-        g.list->EndQuery(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        g_.list->EndQuery(g_.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         for (UINT i = 0; i < runs; ++i) {
-            rec->RecordDispatch(g.list.Get(), compiled.Get(), table.Get());
-            g.list->ResourceBarrier(1, &barrier);
+            rec_->RecordDispatch(g_.list.Get(), compiled_.Get(), table_.Get());
+            g_.list->ResourceBarrier(1, &barrier);
         }
-        g.list->EndQuery(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        g.list->ResolveQueryData(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, g.readback.Get(), 0);
-        if (!g.SubmitAndWait()) {
+        g_.list->EndQuery(g_.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        g_.list->ResolveQueryData(g_.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, g_.readback.Get(), 0);
+        if (!g_.SubmitAndWait()) {
             return -1;
         }
-        return g.ReadSeconds();
+        return g_.ReadSeconds();
     }
+
+    double FlopsPerRun() const { return 2.0 * n_ * static_cast<double>(n_) * n_; }
+
+private:
+    Gpu12& g_;
+    DmlLibrary& lib_;
+    UINT n_ = 0;
+    UINT sizes_[4] = {};
+    DML_BUFFER_TENSOR_DESC bt_{};
+    DML_BINDING_PROPERTIES exec_{};
+    DML_BINDING_TABLE_DESC tdesc_{};
+    DML_BUFFER_BINDING ab_{}, bb_{}, cb_{}, tempB_{}, persistB_{};
+    UINT64 bytes_ = 0;
+    UINT64 tempSize_ = 0;
+    ComPtr<IDMLDevice> dml_;
+    ComPtr<IDMLCompiledOperator> compiled_;
+    ComPtr<ID3D12DescriptorHeap> heap_;
+    ComPtr<IDMLBindingTable> table_;
+    ComPtr<IDMLCommandRecorder> rec_;
+    ComPtr<ID3D12Resource> a_, b_, c_, temp_, persist_;
 };
 
-// Picks the largest matrix size whose single GEMM stays under kMaxSubmission, then the
-// number of runs that fills kTargetSeconds.
-bool GemmBench(Gpu12& g, DmlGemm& dml, bool fp16, double& flops, UINT& nOut, UINT& runsOut) {
-    const double t512 = dml.Run(g, fp16, 512, 1);
+// Largest matrix size whose single GEMM fits a submission comfortably, then sustained runs.
+bool GemmBench(Gpu12& g, DmlLibrary& lib, bool fp16, const std::atomic<bool>& cancel, Sustained& out, UINT& nOut) {
+    double t512 = -1;
+    {
+        GemmSession probe(g, lib);
+        if (!probe.Init(fp16, 512)) {
+            return false;
+        }
+        t512 = probe.Time(4) / 4.0;
+    }
     if (t512 <= 0) {
         return false;
     }
     UINT n = 512;
     for (UINT cand : {4096u, 2048u, 1024u}) {
-        const double scale = std::pow(static_cast<double>(cand) / 512.0, 3.0);
-        if (t512 * scale < kMaxSubmission / 4) {
+        if (t512 * std::pow(static_cast<double>(cand) / 512.0, 3.0) < kChunkSeconds / 4) {
             n = cand;
             break;
         }
     }
-    const double one = t512 * std::pow(static_cast<double>(n) / 512.0, 3.0);
-    const UINT runs = static_cast<UINT>(std::clamp(kTargetSeconds / std::max(one, 1e-6), 1.0, 40.0));
-    const double t = dml.Run(g, fp16, n, runs);
-    if (t <= 0) {
+    GemmSession s(g, lib);
+    if (!s.Init(fp16, n)) {
         return false;
     }
-    flops = 2.0 * n * static_cast<double>(n) * n * runs / t;
+    const double one = s.Time(1);
+    if (one <= 0) {
+        return false;
+    }
+    const UINT runs = static_cast<UINT>(std::clamp(kChunkSeconds / one, 1.0, 200.0));
     nOut = n;
-    runsOut = runs;
-    return true;
+    return Sustain([&] { return std::pair<double, double>{s.Time(runs), s.FlopsPerRun() * runs}; }, kTargetSeconds,
+                   cancel, out);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -428,6 +508,7 @@ void main(uint3 tid : SV_GroupThreadID, uint3 did : SV_DispatchThreadID) {
 }
 )";
 
+
 struct Gpu11 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -446,8 +527,8 @@ struct Gpu11 {
         const D3D_FEATURE_LEVEL fl[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         return compile != nullptr &&
                SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fl,
-                                           static_cast<UINT>(std::size(fl)), D3D11_SDK_VERSION, dev.Put(),
-                                           nullptr, ctx.Put()));
+                                           static_cast<UINT>(std::size(fl)), D3D11_SDK_VERSION, dev.Put(), nullptr,
+                                           ctx.Put()));
     }
 
     ComPtr<ID3D11ComputeShader> Shader(const char* src) {
@@ -484,71 +565,65 @@ struct Gpu11 {
         return b;
     }
 
-    // Waits until the GPU has finished all submitted work.
+    // Spins (no sleeping: Windows sleeps can last 15 ms) until `q` has data.
+    template <class T>
+    bool Wait(ID3D11Query* q, T* data) {
+        const auto start = std::chrono::steady_clock::now();
+        while (ctx->GetData(q, data, sizeof(T), 0) != S_OK) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
     void WaitIdle() {
         D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
         ComPtr<ID3D11Query> q;
-        if (FAILED(dev->CreateQuery(&qd, q.Put()))) {
-            return;
-        }
-        ctx->End(q.Get());
-        ctx->Flush();
-        BOOL done = FALSE;
-        const auto start = std::chrono::steady_clock::now();
-        while (ctx->GetData(q.Get(), &done, sizeof done, 0) != S_OK &&
-               std::chrono::steady_clock::now() - start < std::chrono::seconds(30)) {
-            std::this_thread::yield();
+        if (SUCCEEDED(dev->CreateQuery(&qd, q.Put()))) {
+            ctx->End(q.Get());
+            ctx->Flush();
+            BOOL done = FALSE;
+            Wait(q.Get(), &done);
         }
     }
 
-    // Time of `work` in seconds, or < 0. Uses GPU timestamps, cross-checked with the wall
-    // clock: some drivers (e.g. the WARP software renderer) under-report timestamps for
-    // long dispatch chains, and the wall clock can only over-report, never under-report.
+    // Seconds for `work`: GPU timestamps; the wall clock only when the timestamps are
+    // missing or clearly wrong (more than 50 ms short), as on the WARP software renderer.
     template <class Work>
     double Time(Work&& work) {
         WaitIdle();
         const auto wallStart = std::chrono::steady_clock::now();
-        const double gpu = GpuTime(work);
-        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
-        if (gpu <= 0) {
-            return wall;
-        }
-        return wall > gpu * 1.5 ? wall : gpu;
-    }
-
-    template <class Work>
-    double GpuTime(Work&& work) {
         D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
         ComPtr<ID3D11Query> disjoint, t0, t1;
         dev->CreateQuery(&qd, disjoint.Put());
         qd.Query = D3D11_QUERY_TIMESTAMP;
         dev->CreateQuery(&qd, t0.Put());
         dev->CreateQuery(&qd, t1.Put());
-        if (!disjoint || !t0 || !t1) {
-            return -1;
-        }
-        ctx->Begin(disjoint.Get());
-        ctx->End(t0.Get());
-        work();
-        ctx->End(t1.Get());
-        ctx->End(disjoint.Get());
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-        const auto start = std::chrono::steady_clock::now();
-        while (ctx->GetData(disjoint.Get(), &dj, sizeof dj, 0) != S_OK) {
-            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
-                return -1;
+        double gpu = -1;
+        if (disjoint && t0 && t1) {
+            ctx->Begin(disjoint.Get());
+            ctx->End(t0.Get());
+            work();
+            ctx->End(t1.Get());
+            ctx->End(disjoint.Get());
+            ctx->Flush();
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            UINT64 a = 0, b = 0;
+            if (Wait(disjoint.Get(), &dj) && Wait(t0.Get(), &a) && Wait(t1.Get(), &b) && !dj.Disjoint &&
+                dj.Frequency != 0 && b > a) {
+                gpu = static_cast<double>(b - a) / static_cast<double>(dj.Frequency);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            work();
+            WaitIdle();
         }
-        UINT64 a = 0, b = 0;
-        while (ctx->GetData(t0.Get(), &a, sizeof a, 0) != S_OK) {
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+        if (gpu <= 0 || wall - gpu > 0.05) {
+            return wall;
         }
-        while (ctx->GetData(t1.Get(), &b, sizeof b, 0) != S_OK) {
-        }
-        if (dj.Disjoint || dj.Frequency == 0) {
-            return -1;
-        }
-        return static_cast<double>(b - a) / static_cast<double>(dj.Frequency);
+        return gpu;
     }
 };
 
@@ -558,41 +633,82 @@ struct Consts {
     UINT pad[2];
 };
 
-bool Fp32Bench(Gpu11& g, double& flops, std::string& detail) {
-    ComPtr<ID3D11ComputeShader> cs = g.Shader(kFmaShader);
-    constexpr UINT kGroups = 4096;
-    constexpr UINT kThreads = kGroups * 256;
-    ComPtr<ID3D11Buffer> out = g.Structured(4, kThreads, nullptr, true);
+// The FMA kernel: one dispatch of `iters` x 32 FMAs per thread.
+struct FmaKernel {
+    static constexpr UINT kGroups = 4096;
+    static constexpr UINT kThreads = kGroups * 256;
+    Gpu11& g;
+    ComPtr<ID3D11ComputeShader> cs;
+    ComPtr<ID3D11Buffer> out;
     ComPtr<ID3D11UnorderedAccessView> uav;
-    if (!cs || !out || FAILED(g.dev->CreateUnorderedAccessView(out.Get(), nullptr, uav.Put()))) {
-        return false;
+
+    explicit FmaKernel(Gpu11& gpu) : g(gpu) {
+        cs = g.Shader(kFmaShader);
+        out = g.Structured(4, kThreads, nullptr, true);
+        if (out) {
+            g.dev->CreateUnorderedAccessView(out.Get(), nullptr, uav.Put());
+        }
     }
-    const auto run = [&](UINT iters) {
+    bool Ok() const { return cs && uav; }
+    void Bind(UINT iters, ComPtr<ID3D11Buffer>& cb) {
         Consts c{iters, 0.5f, {0, 0}};
-        ComPtr<ID3D11Buffer> cb = g.Constants(&c, sizeof c);
+        cb = g.Constants(&c, sizeof c);
         ID3D11Buffer* cbs[] = {cb.Get()};
         ID3D11UnorderedAccessView* uavs[] = {uav.Get()};
         g.ctx->CSSetShader(cs.Get(), nullptr, 0);
         g.ctx->CSSetConstantBuffers(0, 1, cbs);
         g.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    }
+    // Picks iterations so one dispatch takes about kChunkSeconds.
+    UINT Calibrate() {
+        ComPtr<ID3D11Buffer> cb;
+        Bind(256, cb);
+        g.Time([&] { g.ctx->Dispatch(kGroups, 1, 1); }); // warm-up / shader compile
+        const double probe = g.Time([&] { g.ctx->Dispatch(kGroups, 1, 1); });
+        if (probe <= 0) {
+            return 0;
+        }
+        return static_cast<UINT>(std::clamp(256.0 * kChunkSeconds / probe, 64.0, 262144.0));
+    }
+    double Run(UINT iters) {
+        ComPtr<ID3D11Buffer> cb;
+        Bind(iters, cb);
         return g.Time([&] { g.ctx->Dispatch(kGroups, 1, 1); });
-    };
-    run(16); // warm-up
-    const double probe = run(64);
-    if (probe <= 0) {
-        return false;
     }
-    const UINT iters = static_cast<UINT>(std::clamp(64.0 * kMaxSubmission / probe, 64.0, 65536.0));
-    const double t = run(iters);
-    if (t <= 0) {
-        return false;
+};
+
+// Keeps the GPU busy so it reaches its boost clocks before anything is measured.
+void WarmUp(Gpu11& g, const std::atomic<bool>& cancel) {
+    FmaKernel k(g);
+    if (!k.Ok()) {
+        return;
     }
-    flops = static_cast<double>(kThreads) * iters * 32.0 * 2.0 / t;
-    detail = WithThousands(kThreads) + " threads x " + WithThousands(iters * 32ULL) + " FMA";
-    return true;
+    const UINT iters = k.Calibrate();
+    double total = 0;
+    while (iters > 0 && total < kWarmupSeconds && !cancel.load()) {
+        const double t = k.Run(iters);
+        if (t <= 0) {
+            return;
+        }
+        total += t;
+    }
 }
 
-bool BandwidthBench(Gpu11& g, double& bytesPerSecond, std::string& detail) {
+bool Fp32Bench(Gpu11& g, const std::atomic<bool>& cancel, Sustained& out, std::string& detail) {
+    FmaKernel k(g);
+    if (!k.Ok()) {
+        return false;
+    }
+    const UINT iters = k.Calibrate();
+    if (iters == 0) {
+        return false;
+    }
+    detail = WithThousands(FmaKernel::kThreads) + " threads x " + WithThousands(iters * 32ULL) + " FMA";
+    const double flops = static_cast<double>(FmaKernel::kThreads) * iters * 32.0 * 2.0;
+    return Sustain([&] { return std::pair<double, double>{k.Run(iters), flops}; }, kTargetSeconds, cancel, out);
+}
+
+bool BandwidthBench(Gpu11& g, const std::atomic<bool>& cancel, Sustained& out) {
     ComPtr<ID3D11ComputeShader> cs = g.Shader(kCopyShader);
     constexpr UINT kCount = 2048 * 16 * 256; // float4 elements = 128 MB
     ComPtr<ID3D11Buffer> src = g.Structured(16, kCount, nullptr, false);
@@ -615,20 +731,14 @@ bool BandwidthBench(Gpu11& g, double& bytesPerSecond, std::string& detail) {
             }
         });
     };
-    run(1);
-    const double one = run(1);
+    run(2);
+    const double one = run(4) / 4.0;
     if (one <= 0) {
         return false;
     }
-    const UINT passes = static_cast<UINT>(std::clamp(kMaxSubmission / one, 1.0, 100.0));
-    const double t = run(passes);
-    if (t <= 0) {
-        return false;
-    }
+    const UINT passes = static_cast<UINT>(std::clamp(kChunkSeconds / one, 1.0, 500.0));
     const double bytes = 2.0 * 16.0 * kCount * passes; // read + write
-    bytesPerSecond = bytes / t;
-    detail = "128 MB read + write x " + std::to_string(passes);
-    return true;
+    return Sustain([&] { return std::pair<double, double>{run(passes), bytes}; }, kTargetSeconds, cancel, out);
 }
 
 // CPU reference for one body (same formula as the shader).
@@ -646,98 +756,122 @@ void NBodyReference(const std::vector<float>& pos, UINT n, UINT body, float eps2
     }
 }
 
-bool NBodyBench(Gpu11& g, double& flops, double& interactions, std::string& detail, bool& valid) {
-    ComPtr<ID3D11ComputeShader> cs = g.Shader(kNBodyShader);
-    if (!cs) {
-        return false;
-    }
-    valid = true;
-    // validate: read the result back and compare 8 bodies with the CPU reference, so a
-    // driver that skips work cannot produce a fake score.
-    const auto run = [&](UINT n, UINT steps, bool validate) {
-        std::vector<float> init(static_cast<std::size_t>(n) * 4);
+class NBodySim {
+public:
+    NBodySim(Gpu11& g, ID3D11ComputeShader* cs, UINT n) : g_(g), cs_(cs), n_(n), init_(static_cast<std::size_t>(n) * 4) {
         UINT seed = 12345;
-        for (float& v : init) {
+        for (float& v : init_) {
             seed = seed * 1664525u + 1013904223u;
             v = static_cast<float>(seed >> 8) / 16777216.0f * 2.0f - 1.0f;
         }
         for (UINT i = 0; i < n; ++i) {
-            init[static_cast<std::size_t>(i) * 4 + 3] = 1.0f; // mass
+            init_[static_cast<std::size_t>(i) * 4 + 3] = 1.0f; // mass
         }
-        ComPtr<ID3D11Buffer> pos = g.Structured(16, n, init.data(), false);
-        ComPtr<ID3D11Buffer> acc = g.Structured(16, n, nullptr, true);
-        ComPtr<ID3D11ShaderResourceView> srv;
-        ComPtr<ID3D11UnorderedAccessView> uav;
-        Consts c{n, 0.01f, {0, 0}};
-        ComPtr<ID3D11Buffer> cb = g.Constants(&c, sizeof c);
-        if (!pos || !acc || !cb || FAILED(g.dev->CreateShaderResourceView(pos.Get(), nullptr, srv.Put())) ||
-            FAILED(g.dev->CreateUnorderedAccessView(acc.Get(), nullptr, uav.Put()))) {
-            return -1.0;
-        }
-        ID3D11ShaderResourceView* srvs[] = {srv.Get()};
-        ID3D11UnorderedAccessView* uavs[] = {uav.Get()};
-        ID3D11Buffer* cbs[] = {cb.Get()};
-        g.ctx->CSSetShader(cs.Get(), nullptr, 0);
-        g.ctx->CSSetShaderResources(0, 1, srvs);
-        g.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        g.ctx->CSSetConstantBuffers(0, 1, cbs);
-        const double t = g.Time([&] {
+        pos_ = g.Structured(16, n, init_.data(), false);
+        acc_ = g.Structured(16, n, nullptr, true);
+        Consts c{n, kEps2, {0, 0}};
+        cb_ = g.Constants(&c, sizeof c);
+        ok_ = pos_ && acc_ && cb_ && SUCCEEDED(g.dev->CreateShaderResourceView(pos_.Get(), nullptr, srv_.Put())) &&
+              SUCCEEDED(g.dev->CreateUnorderedAccessView(acc_.Get(), nullptr, uav_.Put()));
+    }
+    bool Ok() const { return ok_; }
+    double Run(UINT steps) {
+        ID3D11ShaderResourceView* srvs[] = {srv_.Get()};
+        ID3D11UnorderedAccessView* uavs[] = {uav_.Get()};
+        ID3D11Buffer* cbs[] = {cb_.Get()};
+        g_.ctx->CSSetShader(cs_, nullptr, 0);
+        g_.ctx->CSSetShaderResources(0, 1, srvs);
+        g_.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        g_.ctx->CSSetConstantBuffers(0, 1, cbs);
+        return g_.Time([&] {
             for (UINT s = 0; s < steps; ++s) {
-                g.ctx->Dispatch(n / 256, 1, 1);
+                g_.ctx->Dispatch(n_ / 256, 1, 1);
             }
         });
-        if (validate && t > 0) {
-            D3D11_BUFFER_DESC sd{};
-            sd.ByteWidth = 16 * 8;
-            sd.Usage = D3D11_USAGE_STAGING;
-            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            ComPtr<ID3D11Buffer> staging;
-            D3D11_BOX box{0, 0, 0, 16 * 8, 1, 1};
-            D3D11_MAPPED_SUBRESOURCE m{};
-            valid = SUCCEEDED(g.dev->CreateBuffer(&sd, nullptr, staging.Put()));
-            if (valid) {
-                g.ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, acc.Get(), 0, &box);
-                valid = SUCCEEDED(g.ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m));
-            }
-            if (valid) {
-                const auto* gpu = static_cast<const float*>(m.pData);
-                for (UINT b = 0; b < 8 && valid; ++b) {
-                    double ref[3];
-                    NBodyReference(init, n, b, 0.01f, ref);
-                    for (int k = 0; k < 3; ++k) {
-                        const double err = std::fabs(gpu[b * 4 + k] - ref[k]);
-                        valid = valid && err <= 1e-2 * (std::fabs(ref[k]) + 1.0);
-                    }
-                }
-                g.ctx->Unmap(staging.Get(), 0);
+    }
+    // Reads back 8 bodies and compares them with the CPU reference, so a driver that
+    // skips work cannot produce a fake score.
+    bool Validate() {
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth = 16 * 8;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(g_.dev->CreateBuffer(&sd, nullptr, staging.Put()))) {
+            return false;
+        }
+        D3D11_BOX box{0, 0, 0, 16 * 8, 1, 1};
+        g_.ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, acc_.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(g_.ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            return false;
+        }
+        const auto* gpu = static_cast<const float*>(m.pData);
+        bool valid = true;
+        for (UINT b = 0; b < 8 && valid; ++b) {
+            double ref[3];
+            NBodyReference(init_, n_, b, kEps2, ref);
+            for (int k = 0; k < 3; ++k) {
+                valid = valid && std::fabs(gpu[b * 4 + k] - ref[k]) <= 1e-2 * (std::fabs(ref[k]) + 1.0);
             }
         }
-        return t;
-    };
-    run(4096, 1, false);
-    const double t4k = run(4096, 1, false);
+        g_.ctx->Unmap(staging.Get(), 0);
+        return valid;
+    }
+    double InteractionsPerStep() const { return static_cast<double>(n_) * n_; }
+
+private:
+    static constexpr float kEps2 = 0.01f;
+    Gpu11& g_;
+    ID3D11ComputeShader* cs_;
+    UINT n_;
+    std::vector<float> init_;
+    ComPtr<ID3D11Buffer> pos_, acc_, cb_;
+    ComPtr<ID3D11ShaderResourceView> srv_;
+    ComPtr<ID3D11UnorderedAccessView> uav_;
+    bool ok_ = false;
+};
+
+bool NBodyBench(Gpu11& g, const std::atomic<bool>& cancel, Sustained& out, UINT& bodies, bool& valid) {
+    ComPtr<ID3D11ComputeShader> cs = g.Shader(kNBodyShader);
+    if (!cs) {
+        return false;
+    }
+    double t4k = -1;
+    {
+        NBodySim probe(g, cs.Get(), 4096);
+        if (!probe.Ok()) {
+            return false;
+        }
+        probe.Run(1);
+        t4k = probe.Run(4) / 4.0;
+    }
     if (t4k <= 0) {
         return false;
     }
     UINT n = 4096;
     for (UINT cand : {65536u, 32768u, 16384u, 8192u}) {
         const double scale = (static_cast<double>(cand) / 4096.0) * (static_cast<double>(cand) / 4096.0);
-        if (t4k * scale < kMaxSubmission / 4) {
+        if (t4k * scale < kChunkSeconds / 2) {
             n = cand;
             break;
         }
     }
-    const double oneStep = t4k * (static_cast<double>(n) / 4096.0) * (static_cast<double>(n) / 4096.0);
-    const UINT steps = static_cast<UINT>(std::clamp(kMaxSubmission / std::max(oneStep, 1e-6), 1.0, 50.0));
-    const double t = run(n, steps, true);
-    if (t <= 0) {
+    NBodySim sim(g, cs.Get(), n);
+    if (!sim.Ok()) {
         return false;
     }
-    interactions = static_cast<double>(n) * n * steps / t;
-    flops = interactions * 20.0; // standard N-body convention: 20 FLOPs per interaction
-    char buf[96];
-    std::snprintf(buf, sizeof buf, "%s bodies, %.1f simulation steps/s", WithThousands(n).c_str(), steps / t);
-    detail = buf;
+    const double one = sim.Run(1);
+    if (one <= 0) {
+        return false;
+    }
+    const UINT steps = static_cast<UINT>(std::clamp(kChunkSeconds / one, 1.0, 500.0));
+    bodies = n;
+    if (!Sustain([&] { return std::pair<double, double>{sim.Run(steps), sim.InteractionsPerStep() * steps}; },
+                 kTargetSeconds, cancel, out)) {
+        return false;
+    }
+    valid = sim.Validate();
     return true;
 }
 
@@ -765,34 +899,44 @@ std::vector<BenchResult> RunBenchmarks(IDXGIAdapter1* adapter, const BenchProgre
         return !cancel.load();
     };
 
+    Gpu11 g11;
+    const bool ok11 = g11.Init(adapter);
+    if (!step("Warming up the GPU (boost clocks)", 2)) {
+        return out;
+    }
+    if (ok11) {
+        WarmUp(g11, cancel);
+    }
+
     // --- Tensor / neural (DirectML) ---
     double fp16 = 0, fp32 = 0;
     {
         Gpu12 g12;
-        DmlGemm dml;
+        DmlLibrary dml;
         const bool ok12 = g12.Init(adapter);
-        if (!step("Tensor / neural: FP16 matrix multiply (DirectML)", 5)) {
+        if (!step("Tensor / neural: FP16 matrix multiply (DirectML)", 12)) {
             return out;
         }
-        UINT n = 0, runs = 0;
-        if (ok12 && GemmBench(g12, dml, true, fp16, n, runs)) {
+        Sustained s;
+        UINT n = 0;
+        if (ok12 && GemmBench(g12, dml, true, cancel, s, n)) {
+            fp16 = s.rate;
             BenchResult r{"fp16-gemm", "Tensor / neural (FP16 matrix multiply)", "", "", "", fp16, true};
             FormatFlops(fp16, r.value, r.unit);
-            r.detail = std::to_string(n) + " x " + std::to_string(n) + " GEMM, " + std::to_string(runs) +
-                       " runs, DirectML " + dml.version;
+            r.detail = std::to_string(n) + "\xC2\xB3 GEMM, " + SustainedDetail(s) + ", DirectML " + dml.version;
             out.push_back(r);
         } else {
             out.push_back(Failed("fp16-gemm", "Tensor / neural (FP16 matrix multiply)",
                                  ok12 ? "DirectML could not run FP16 GEMM" : "No Direct3D 12 device"));
         }
-        if (!step("Neural baseline: FP32 matrix multiply (DirectML)", 25)) {
+        if (!step("Neural baseline: FP32 matrix multiply (DirectML)", 30)) {
             return out;
         }
-        if (ok12 && GemmBench(g12, dml, false, fp32, n, runs)) {
+        if (ok12 && GemmBench(g12, dml, false, cancel, s, n)) {
+            fp32 = s.rate;
             BenchResult r{"fp32-gemm", "Neural baseline (FP32 matrix multiply)", "", "", "", fp32, true};
             FormatFlops(fp32, r.value, r.unit);
-            r.detail = std::to_string(n) + " x " + std::to_string(n) + " GEMM, " + std::to_string(runs) +
-                       " runs, DirectML " + dml.version;
+            r.detail = std::to_string(n) + "\xC2\xB3 GEMM, " + SustainedDetail(s) + ", DirectML " + dml.version;
             out.push_back(r);
         } else {
             out.push_back(Failed("fp32-gemm", "Neural baseline (FP32 matrix multiply)", "DirectML could not run FP32 GEMM"));
@@ -808,48 +952,46 @@ std::vector<BenchResult> RunBenchmarks(IDXGIAdapter1* adapter, const BenchProgre
         }
     }
 
-    // --- D3D11 compute benchmarks ---
-    Gpu11 g11;
-    const bool ok11 = g11.Init(adapter);
-    if (!step("FP32 shader compute", 45)) {
+    // --- D3D11 compute ---
+    if (!step("FP32 shader compute", 48)) {
         return out;
     }
-    double flops = 0;
+    Sustained s;
     std::string detail;
-    if (ok11 && Fp32Bench(g11, flops, detail)) {
-        BenchResult r{"fp32-compute", "FP32 shader compute", "", "", detail, flops, true};
-        FormatFlops(flops, r.value, r.unit);
+    if (ok11 && Fp32Bench(g11, cancel, s, detail)) {
+        BenchResult r{"fp32-compute", "FP32 shader compute", "", "", detail + ", " + SustainedDetail(s), s.rate, true};
+        FormatFlops(s.rate, r.value, r.unit);
         out.push_back(r);
     } else {
         out.push_back(Failed("fp32-compute", "FP32 shader compute", ok11 ? "Compute shader failed" : "No Direct3D 11 device"));
     }
-    if (!step("Memory bandwidth", 65)) {
+    if (!step("Memory bandwidth", 66)) {
         return out;
     }
-    double bps = 0;
-    if (ok11 && BandwidthBench(g11, bps, detail)) {
+    if (ok11 && BandwidthBench(g11, cancel, s)) {
         char buf[32];
-        std::snprintf(buf, sizeof buf, "%.1f", bps / 1e9);
-        out.push_back(BenchResult{"bandwidth", "Memory bandwidth", buf, "GB/s", detail, bps / 1e9, true});
+        std::snprintf(buf, sizeof buf, "%.1f", s.rate / 1e9);
+        out.push_back(BenchResult{"bandwidth", "Memory bandwidth", buf, "GB/s", "128 MB read + write, " + SustainedDetail(s),
+                                  s.rate / 1e9, true});
     } else {
         out.push_back(Failed("bandwidth", "Memory bandwidth", "Compute shader failed"));
     }
-    if (!step("Physics simulation (N-body)", 80)) {
+    if (!step("Physics simulation (N-body)", 82)) {
         return out;
     }
-    double inter = 0;
-    double nbodyFlops = 0;
+    UINT bodies = 0;
     bool valid = true;
-    const bool ran = ok11 && NBodyBench(g11, nbodyFlops, inter, detail, valid);
+    const bool ran = ok11 && NBodyBench(g11, cancel, s, bodies, valid);
     if (ran && !valid) {
         out.push_back(Failed("nbody", "Physics simulation (N-body gravity)",
                              "Result check failed: the driver returned wrong forces"));
     } else if (ran) {
-        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", nbodyFlops, true};
-        FormatFlops(nbodyFlops, r.value, r.unit);
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "%.1f billion interactions/s, ", inter / 1e9);
-        r.detail = buf + detail;
+        const double flops = s.rate * 20.0; // standard N-body convention: 20 FLOPs per interaction
+        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", flops, true};
+        FormatFlops(flops, r.value, r.unit);
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%.1f G interactions/s, %s bodies, ", s.rate / 1e9, WithThousands(bodies).c_str());
+        r.detail = buf + SustainedDetail(s);
         out.push_back(r);
     } else {
         out.push_back(Failed("nbody", "Physics simulation (N-body gravity)", "Compute shader failed"));

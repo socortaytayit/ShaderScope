@@ -123,7 +123,7 @@ Tone Classify(const std::string& v) {
 // ---------------------------------------------------------------------------------------
 // Direct2D / DirectWrite
 // ---------------------------------------------------------------------------------------
-enum Font { F11, F11B, F12, F12B, F12W, F13B, F18B, F22B, F26B, kFontCount };
+enum Font { F11, F11B, F11W, F12, F12B, F12W, F13B, F18B, F22B, F26B, kFontCount };
 
 struct Gfx {
     ss::ComPtr<ID2D1Factory> d2d;
@@ -143,7 +143,7 @@ struct Gfx {
         };
         const Spec specs[kFontCount] = {
             {11.0f, DWRITE_FONT_WEIGHT_NORMAL, false}, {11.0f, DWRITE_FONT_WEIGHT_BOLD, false},
-            {12.5f, DWRITE_FONT_WEIGHT_NORMAL, false}, {12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false},
+            {11.0f, DWRITE_FONT_WEIGHT_NORMAL, true},  {12.5f, DWRITE_FONT_WEIGHT_NORMAL, false}, {12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false},
             {12.5f, DWRITE_FONT_WEIGHT_NORMAL, true},  {13.5f, DWRITE_FONT_WEIGHT_BOLD, false},
             {18.0f, DWRITE_FONT_WEIGHT_BOLD, false},   {22.0f, DWRITE_FONT_WEIGHT_BOLD, false},
             {26.0f, DWRITE_FONT_WEIGHT_EXTRA_BOLD, false},
@@ -775,7 +775,8 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
         const std::wstring intro =
             L"Measures tensor / neural throughput (FP16 matrix multiply through DirectML, which uses Tensor "
             L"cores where the GPU has them), FP32 shader compute, memory bandwidth and a physics simulation. "
-            L"Takes about 10 seconds; close games first for stable numbers.";
+            L"Warms the GPU up to boost clocks, then measures each test for about 3 seconds: about 30 "
+            L"seconds in all. Close games and other GPU work first for stable numbers.";
         const float textH = p.Measure(intro, F12W, w - 2 * in).height;
         const float h = in + 28.0f + textH + 14.0f + 34.0f + (b.running ? 34.0f : 0.0f) + in;
         if (p.Drawing()) {
@@ -822,7 +823,7 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
         {"nbody", "Physics simulation (N-body gravity)", kGreen},
     };
     const float tw = (w - 8.0f) / 2.0f;
-    const float th = 98.0f;
+    const float th = 110.0f;
     if (p.Drawing()) {
         for (std::size_t i = 0; i < std::size(specs); ++i) {
             const ss::BenchResult* r = nullptr;
@@ -844,7 +845,7 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
                 if (r->id != "tensor-speedup") {
                     p.Text(W(r->unit), F12B, Rect(tx + 18.0f + vw, ty + 42.0f, tw - vw - 30.0f, 18.0f), kMuted);
                 }
-                p.Text(W(r->detail), F11, Rect(tx + 12.0f, ty + 70.0f, tw - 24.0f, 16.0f), kMuted);
+                p.Text(W(r->detail), F11W, Rect(tx + 12.0f, ty + 68.0f, tw - 24.0f, 32.0f), kMuted);
             } else {
                 p.Text(r != nullptr ? W(r->value) : L"Not run yet", F12, Rect(tx + 12.0f, ty + 40.0f, tw - 24.0f, 18.0f),
                        r != nullptr ? kBadFg : kMuted);

@@ -21,7 +21,7 @@ so a newer Agility SDK can be dropped into the `D3D12` folder without rebuilding
 | **Video** | Every hardware decode profile the driver reports (H.264, HEVC 8/10/12-bit, 4:2:2, 4:4:4, VP9, AV1, ...) with its maximum resolution, and H.264/HEVC/AV1 hardware encode |
 | **DirectX 11** | Feature level, threading, 11.1-11.4 options |
 | **Displays** | Each monitor: name, connection (HDMI/DisplayPort), resolution, refresh rate, bit depth, HDR state, luminance; variable refresh (tearing) support |
-| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s). About 10 seconds; each GPU submission is sized to stay far below the Windows GPU timeout |
+| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s), checked against a CPU reference. A 3-second warm-up brings the GPU to boost clocks, then each test is measured for about 3 seconds of GPU time (about 30 seconds in all) and shows its run-to-run spread; each GPU submission stays far below the Windows GPU timeout |
 
 Values are coloured: green = supported, red = not supported, grey = not reported by the driver.
 **Ctrl+C** copies the current tab as text, **Ctrl+Tab** switches tabs, **F5** refreshes, and
