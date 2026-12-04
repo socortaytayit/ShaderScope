@@ -890,7 +890,10 @@ float HistoryCard(Painter& p, float x, float y, float w) {
     const float in = 14.0f;
     const std::vector<ss::HistoryRecord> rows = HistoryFor(a->name);
     const std::size_t shown = std::min<std::size_t>(rows.size(), 8);
-    const float h = in + 28.0f + (shown == 0 ? 20.0f : 24.0f + static_cast<float>(shown) * 26.0f) + in;
+    const std::wstring empty = L"Nothing saved yet. Run the benchmark, then press Save results to compare later runs "
+                               L"(for example after a driver update).";
+    const float emptyH = p.Measure(empty, F11W, w - 2 * in).height;
+    const float h = in + 28.0f + (shown == 0 ? emptyH : 24.0f + static_cast<float>(shown) * 26.0f) + in;
     if (!p.Drawing()) {
         return h;
     }
@@ -898,9 +901,7 @@ float HistoryCard(Painter& p, float x, float y, float w) {
     CardTitle(p, x + in, y + in, w - 2 * in, "Saved results for this GPU");
     const float ty = y + in + 28.0f;
     if (shown == 0) {
-        p.Text(L"Nothing saved yet. Run the benchmark, then press Save results to compare later runs "
-               L"(for example after a driver update).",
-               F11, Rect(x + in, ty, w - 2 * in, 18.0f), kMuted);
+        p.Text(empty, F11W, Rect(x + in, ty, w - 2 * in, emptyH + 2.0f), kMuted);
         return h;
     }
     // Columns: date, driver, tensor, FP32, bandwidth, N-body.
