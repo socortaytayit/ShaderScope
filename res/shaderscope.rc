@@ -1,0 +1,35 @@
+// ShaderScope resources: icon, manifest, version info.
+#include <windows.h>
+#include "../src/version.h"
+
+1 ICON "shaderscope.ico"
+1 RT_MANIFEST "shaderscope.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION SS_VERSION_MAJOR,SS_VERSION_MINOR,SS_VERSION_PATCH,0
+ PRODUCTVERSION SS_VERSION_MAJOR,SS_VERSION_MINOR,SS_VERSION_PATCH,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "SOCOR Construction Corporation - IT Division"
+            VALUE "FileDescription", "ShaderScope - GPU and DirectX feature inspector"
+            VALUE "FileVersion", SS_VERSION_STRING
+            VALUE "InternalName", "ShaderScope"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Prince Harold Llego"
+            VALUE "OriginalFilename", "ShaderScope.exe"
+            VALUE "ProductName", "ShaderScope"
+            VALUE "ProductVersion", SS_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

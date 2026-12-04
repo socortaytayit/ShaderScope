@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.24)
+project(ShaderScope VERSION 1.0.0 LANGUAGES CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF) # ISO C++20, no compiler extensions
+
+option(SHADERSCOPE_TESTS_ONLY "Build only the platform-independent unit tests" OFF)
+
+# ---------------------------------------------------------------------------------------
+# Unit tests for the pure formatting code (build and run on any OS).
+# ---------------------------------------------------------------------------------------
+add_executable(shaderscope_tests tests/test_format.cpp src/format.cpp)
+target_include_directories(shaderscope_tests PRIVATE src)
+if(MSVC)
+    target_compile_options(shaderscope_tests PRIVATE /permissive- /Zc:__cplusplus /W4 /WX /utf-8)
+else()
+    target_compile_options(shaderscope_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+enable_testing()
+add_test(NAME format COMMAND shaderscope_tests)
+
+if(SHADERSCOPE_TESTS_ONLY)
+    return()
+endif()
+
+# ---------------------------------------------------------------------------------------
+# DirectX 12 Agility SDK 1.621 (Shader Model 6.10), from nuget.org, hash-checked.
+# ---------------------------------------------------------------------------------------
+include(FetchContent)
+FetchContent_Declare(agility_sdk
+    URL https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.621.0/microsoft.direct3d.d3d12.1.621.0.nupkg
+    URL_HASH SHA256=560fb6b1904812529fb505a71840674ec1f34bbe48fba47729170370cdaf0141
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    DOWNLOAD_NAME agility_sdk.zip
+)
+FetchContent_MakeAvailable(agility_sdk)
+set(AGILITY_DIR ${agility_sdk_SOURCE_DIR}/build/native)
+
+add_executable(ShaderScope WIN32
+    src/main.cpp
+    src/gpu_info.cpp
+    src/sensors.cpp
+    src/nvml.cpp
+    src/capture.cpp
+    src/format.cpp
+    src/guids.cpp
+    res/shaderscope.rc
+)
+# Agility SDK headers must come before the Windows SDK's older d3d12.h.
+target_include_directories(ShaderScope BEFORE PRIVATE ${AGILITY_DIR}/include)
+target_include_directories(ShaderScope PRIVATE src)
+target_compile_definitions(ShaderScope PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+                           _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(ShaderScope PRIVATE d3d12 d3d11 dxgi setupapi pdh comctl32 comdlg32 dwmapi
+                      uxtheme version ole32 windowscodecs shell32 gdi32 user32 msimg32 advapi32)
+
+if(MSVC)
+    target_compile_options(ShaderScope PRIVATE /permissive- /Zc:__cplusplus /W4 /WX /utf-8)
+    # The manifest comes from the .rc file.
+    target_link_options(ShaderScope PRIVATE /MANIFEST:NO)
+else()
+    target_compile_options(ShaderScope PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_options(ShaderScope PRIVATE -municode -static)
+endif()
+
+# Ship the Agility runtime in .\D3D12\ next to the .exe.
+add_custom_command(TARGET ShaderScope POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ShaderScope>/D3D12
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${AGILITY_DIR}/bin/x64/D3D12Core.dll
+            ${AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll
+            $<TARGET_FILE_DIR:ShaderScope>/D3D12/
+)
+
+install(TARGETS ShaderScope RUNTIME DESTINATION .)
+install(FILES ${AGILITY_DIR}/bin/x64/D3D12Core.dll ${AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll
+        DESTINATION D3D12)
+install(FILES README.md LICENSE DESTINATION .)

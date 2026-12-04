@@ -1,0 +1,7 @@
+build/
+dist/
+out/
+.vs/
+*.zip
+screenshots/
+report.txt
