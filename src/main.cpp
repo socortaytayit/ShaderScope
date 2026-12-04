@@ -910,7 +910,7 @@ float TabBar(Painter& p, float x, float y, float w) {
     for (std::size_t i = 0; i < g_app.tabs.size(); ++i) {
         const bool active = static_cast<int>(i) == g_app.tab;
         const std::wstring label = W(g_app.tabs[i].label);
-        const float tw = p.Measure(label, active ? F12B : F12).width + 24.0f;
+        const float tw = p.Measure(label, active ? F12B : F12).width + 20.0f;
         if (tx + tw > x + w && tx > x) {
             tx = x;
             ty += 34.0f;
@@ -927,7 +927,7 @@ float TabBar(Painter& p, float x, float y, float w) {
         if (p.Drawing()) {
             g_app.hits.push_back({id, r});
         }
-        tx += tw + 4.0f;
+        tx += tw + 2.0f;
     }
     return ty + 28.0f - y;
 }

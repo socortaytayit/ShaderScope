@@ -484,9 +484,40 @@ struct Gpu11 {
         return b;
     }
 
-    // GPU time of `work` in seconds, or < 0.
+    // Waits until the GPU has finished all submitted work.
+    void WaitIdle() {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        ComPtr<ID3D11Query> q;
+        if (FAILED(dev->CreateQuery(&qd, q.Put()))) {
+            return;
+        }
+        ctx->End(q.Get());
+        ctx->Flush();
+        BOOL done = FALSE;
+        const auto start = std::chrono::steady_clock::now();
+        while (ctx->GetData(q.Get(), &done, sizeof done, 0) != S_OK &&
+               std::chrono::steady_clock::now() - start < std::chrono::seconds(30)) {
+            std::this_thread::yield();
+        }
+    }
+
+    // Time of `work` in seconds, or < 0. Uses GPU timestamps, cross-checked with the wall
+    // clock: some drivers (e.g. the WARP software renderer) under-report timestamps for
+    // long dispatch chains, and the wall clock can only over-report, never under-report.
     template <class Work>
     double Time(Work&& work) {
+        WaitIdle();
+        const auto wallStart = std::chrono::steady_clock::now();
+        const double gpu = GpuTime(work);
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+        if (gpu <= 0) {
+            return wall;
+        }
+        return wall > gpu * 1.5 ? wall : gpu;
+    }
+
+    template <class Work>
+    double GpuTime(Work&& work) {
         D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
         ComPtr<ID3D11Query> disjoint, t0, t1;
         dev->CreateQuery(&qd, disjoint.Put());
