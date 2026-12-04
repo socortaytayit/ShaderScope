@@ -22,7 +22,7 @@ BEGIN
             VALUE "FileDescription", "ShaderScope - GPU and DirectX feature inspector"
             VALUE "FileVersion", SS_VERSION_STRING
             VALUE "InternalName", "ShaderScope"
-            VALUE "LegalCopyright", "Copyright (c) 2026 Socor Taytay IT (Prince Harold Llego)"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Socor Taytay IT (Prince Harold Llego, Christopher Balag)"
             VALUE "OriginalFilename", "ShaderScope.exe"
             VALUE "ProductName", "ShaderScope"
             VALUE "ProductVersion", SS_VERSION_STRING
