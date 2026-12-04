@@ -808,8 +808,8 @@ Page ShaderModelPage(ID3D12Device* dev, const DeviceCaps& c) {
         {0x6a, "LinAlg matrix, group wave index, variable groupshared"},
     }};
     for (const Milestone& m : kMilestones) {
-        Add(byVersion, "Shader Model " + ShaderModelName(m.value) + " - " + m.what,
-            sm >= m.value ? "Supported" : "No");
+        Add(byVersion, "Shader Model " + ShaderModelName(m.value),
+            std::string(sm >= m.value ? "Supported - " : "No - ") + m.what);
     }
     if (sm > 0x6a) {
         Add(byVersion, "Shader Model " + ShaderModelName(sm), "Supported (newer than ShaderScope)");

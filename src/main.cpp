@@ -243,16 +243,16 @@ void SetCell(int item, int col, const std::string& text) {
     ListView_SetItemText(g_app.list, item, col, t.data());
 }
 
-// Value column as wide as its longest entry (30-55% of the list), feature column gets the rest.
+// Feature column as wide as its longest name (35-62% of the list), value column gets the rest.
 void FitColumns() {
     RECT rc{};
     GetClientRect(g_app.list, &rc);
     const int total = std::max<int>(rc.right - rc.left - GetSystemMetrics(SM_CXVSCROLL), Scale(300));
-    ListView_SetColumnWidth(g_app.list, 1, LVSCW_AUTOSIZE_USEHEADER);
-    const int value = std::clamp(ListView_GetColumnWidth(g_app.list, 1) + Scale(12), total * 30 / 100,
-                                 total * 55 / 100);
-    ListView_SetColumnWidth(g_app.list, 1, value);
-    ListView_SetColumnWidth(g_app.list, 0, total - value);
+    ListView_SetColumnWidth(g_app.list, 0, LVSCW_AUTOSIZE_USEHEADER);
+    const int feature = std::clamp(ListView_GetColumnWidth(g_app.list, 0) + Scale(16), total * 35 / 100,
+                                   total * 62 / 100);
+    ListView_SetColumnWidth(g_app.list, 0, feature);
+    ListView_SetColumnWidth(g_app.list, 1, total - feature);
 }
 
 void ShowStaticPage(const Page& page) {
@@ -290,8 +290,7 @@ void UpdateSensorItems(bool rebuild) {
         SetCell(item, 3, FormatSensor(st.max, s));
     }
     if (g_app.lastSensors.empty() && rebuild) {
-        const int item = AddItem(1, "Sensors");
-        SetCell(item, 1, g_app.sensorsSampled ? "Not available for this adapter" : "Waiting for data...");
+        AddItem(1, g_app.sensorsSampled ? "No sensors available for this adapter" : "Waiting for data...");
     }
 }
 
@@ -584,7 +583,7 @@ LRESULT OnListCustomDraw(NMLVCUSTOMDRAW* cd) {
                 v.rfind(L"Supported", 0) == 0 || v.rfind(L"Tier ", 0) == 0 || v.rfind(L"Up to", 0) == 0 ||
                 v.rfind(L"DirectX 12 Ultimate", 0) == 0) {
                 cd->clrText = kGood;
-            } else if (v == L"No" || v == L"Not supported" || v == L"Disabled") {
+            } else if (v == L"No" || v == L"Not supported" || v == L"Disabled" || v.rfind(L"No - ", 0) == 0) {
                 cd->clrText = kBad;
             } else if (v == L"Not reported") {
                 cd->clrText = kMuted;
