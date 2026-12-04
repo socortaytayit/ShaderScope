@@ -94,6 +94,38 @@ int main() {
     Expect(PcieGenName(4), "PCIe 4.0 (16 GT/s)", "PCIe gen4");
     Expect(PcieGenName(9), "PCIe (speed code 9)", "PCIe unknown");
 
+    // Theoretical peaks: RTX 2060 (Turing, 1,920 cores, 30 SMs, 192-bit GDDR6 at 14 Gbps).
+    const auto near = [](double got, double want) { return got > want * 0.999 && got < want * 1.001; };
+    Expect(near(PeakFp32(1920, 1680), 6.4512e12), "FP32 peak 2060 @1680");
+    Expect(CoresPerSm("Turing") == 64 && CoresPerSm("Ampere") == 128 && CoresPerSm("Blackwell") == 128,
+           "cores per SM");
+    Expect(CoresPerSm("Unknown") == 0, "cores per SM unknown");
+    Expect(near(PeakTensorFp16(1920, "Turing", 1680), 30.0 * 1024 * 1680e6), "Tensor peak 2060");
+    Expect(near(PeakTensorFp16(16384, "Ada Lovelace", 2520), 128.0 * 1024 * 2520e6), "Tensor peak 4090");
+    Expect(PeakTensorFp16(1280, "Pascal", 1700) == 0, "Pascal has no Tensor cores");
+    Expect(near(PeakBandwidth(7000, 192), 336e9), "bandwidth 2060 stock");
+    Expect(near(PeakBandwidth(7752, 192), 372.096e9), "bandwidth 2060 memory OC");
+
+    // Benchmark history lines round-trip; tabs in names cannot break the format.
+    HistoryRecord h;
+    h.date = "2026-12-04 22:54";
+    h.gpu = "NVIDIA GeForce\tRTX 2060";
+    h.driver = "635.05";
+    h.version = "1.2.0";
+    h.fp16Tflops = 41.12;
+    h.fp32GemmTflops = 6.55;
+    h.fp32Tflops = 7.42;
+    h.bandwidthGBs = 334.1;
+    h.nbodyTflops = 5.14;
+    HistoryRecord back;
+    Expect(ParseHistoryLine(FormatHistoryLine(h), back), "history round-trip parses");
+    Expect(back.gpu, "NVIDIA GeForce RTX 2060", "history gpu tab cleaned");
+    Expect(back.driver, "635.05", "history driver");
+    Expect(near(back.fp16Tflops, 41.12) && near(back.bandwidthGBs, 334.1) && near(back.nbodyTflops, 5.14),
+           "history numbers");
+    Expect(!ParseHistoryLine("# date\tgpu", back), "history header ignored");
+    Expect(!ParseHistoryLine("a\tb\tc\td\tx\t1\t2\t3\t4", back), "history bad number rejected");
+
     // Report layout.
     const std::vector<Page> pages = {
         Page{"DirectX 12", {Section{"General", {Row{"Shader model", "6.10"}}}}},

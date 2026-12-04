@@ -63,6 +63,32 @@ std::string PcieGenName(unsigned speed);
 // Formats a percentage/temperature etc. with fixed decimals.
 std::string Fixed(double value, int decimals, const std::string& unit);
 
+// ---- Theoretical peaks (NVIDIA; values from NVML) -------------------------------------
+// FP32 FLOP/s: every CUDA core does one FMA (2 FLOPs) per clock.
+double PeakFp32(unsigned cudaCores, double gpuMHz);
+// CUDA cores per streaming multiprocessor for an NVML architecture name, 0 if unknown.
+unsigned CoresPerSm(const std::string& architecture);
+// Dense FP16 Tensor FLOP/s (FP16 accumulate): 1024 FLOPs per SM per clock on Turing,
+// Ampere, Ada and Blackwell GeForce GPUs; 0 when the GPU has no Tensor cores.
+double PeakTensorFp16(unsigned cudaCores, const std::string& architecture, double gpuMHz);
+// Memory bytes/s. NVML reports GDDR6/6X/7 memory clocks at half the data rate.
+double PeakBandwidth(double memMHz, unsigned busWidthBits);
+
+// ---- Saved benchmark history (one tab-separated line per run) -------------------------
+struct HistoryRecord {
+    std::string date;     // "2026-12-04 22:54"
+    std::string gpu;
+    std::string driver;
+    std::string version;  // ShaderScope version
+    double fp16Tflops = 0;
+    double fp32GemmTflops = 0;
+    double fp32Tflops = 0;
+    double bandwidthGBs = 0;
+    double nbodyTflops = 0;
+};
+std::string FormatHistoryLine(const HistoryRecord& r);
+bool ParseHistoryLine(const std::string& line, HistoryRecord& out);
+
 // Text report of all pages, used by --report and "Save Report".
 std::string RenderReport(const std::string& header, const std::vector<Page>& pages);
 

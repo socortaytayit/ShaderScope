@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 
 namespace ss {
 
@@ -166,6 +167,78 @@ std::string Fixed(double value, int decimals, const std::string& unit) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.*f", decimals, value);
     return unit.empty() ? std::string(buf) : std::string(buf) + " " + unit;
+}
+
+double PeakFp32(unsigned cudaCores, double gpuMHz) { return 2.0 * cudaCores * gpuMHz * 1e6; }
+
+unsigned CoresPerSm(const std::string& a) {
+    if (a == "Turing" || a == "Volta" || a == "Pascal" || a == "Hopper") {
+        return 64;
+    }
+    if (a == "Ampere" || a == "Ada Lovelace" || a == "Blackwell") {
+        return 128;
+    }
+    return 0;
+}
+
+double PeakTensorFp16(unsigned cudaCores, const std::string& a, double gpuMHz) {
+    if (a != "Turing" && a != "Ampere" && a != "Ada Lovelace" && a != "Blackwell") {
+        return 0;
+    }
+    const unsigned perSm = CoresPerSm(a);
+    return perSm == 0 ? 0 : static_cast<double>(cudaCores / perSm) * 1024.0 * gpuMHz * 1e6;
+}
+
+double PeakBandwidth(double memMHz, unsigned busWidthBits) { return memMHz * 1e6 * 2.0 * busWidthBits / 8.0; }
+
+namespace {
+std::string Clean(std::string s) {
+    for (char& c : s) {
+        if (c == '\t' || c == '\n' || c == '\r') {
+            c = ' ';
+        }
+    }
+    return s;
+}
+} // namespace
+
+std::string FormatHistoryLine(const HistoryRecord& r) {
+    char nums[160];
+    std::snprintf(nums, sizeof nums, "%.4f\t%.4f\t%.4f\t%.2f\t%.4f", r.fp16Tflops, r.fp32GemmTflops, r.fp32Tflops,
+                  r.bandwidthGBs, r.nbodyTflops);
+    return Clean(r.date) + "\t" + Clean(r.gpu) + "\t" + Clean(r.driver) + "\t" + Clean(r.version) + "\t" + nums;
+}
+
+bool ParseHistoryLine(const std::string& line, HistoryRecord& out) {
+    std::vector<std::string> f;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t tab = line.find('\t', start);
+        f.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+        if (tab == std::string::npos) {
+            break;
+        }
+        start = tab + 1;
+    }
+    if (f.size() != 9 || f[0].empty() || f[0][0] == '#') {
+        return false;
+    }
+    HistoryRecord r;
+    r.date = f[0];
+    r.gpu = f[1];
+    r.driver = f[2];
+    r.version = f[3];
+    double* nums[5] = {&r.fp16Tflops, &r.fp32GemmTflops, &r.fp32Tflops, &r.bandwidthGBs, &r.nbodyTflops};
+    for (int i = 0; i < 5; ++i) {
+        char* end = nullptr;
+        const std::string& s = f[static_cast<std::size_t>(4 + i)];
+        *nums[i] = std::strtod(s.c_str(), &end);
+        if (s.empty() || end == nullptr || *end != '\0') {
+            return false;
+        }
+    }
+    out = r;
+    return true;
 }
 
 std::string RenderReport(const std::string& header, const std::vector<Page>& pages) {

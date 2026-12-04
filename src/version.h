@@ -2,7 +2,7 @@
 #pragma once
 
 #define SS_VERSION_MAJOR 1
-#define SS_VERSION_MINOR 1
-#define SS_VERSION_PATCH 1
-#define SS_VERSION_STRING "1.1.1"
-#define SS_VERSION_WSTRING L"1.1.1"
+#define SS_VERSION_MINOR 2
+#define SS_VERSION_PATCH 0
+#define SS_VERSION_STRING "1.2.0"
+#define SS_VERSION_WSTRING L"1.2.0"

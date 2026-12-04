@@ -49,7 +49,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "--report exited with $($p.ExitCode)" }
           $r = Get-Content report.txt -Raw
           Write-Host $r
-          foreach ($s in 'ShaderScope 1.1.1', '==== Graphics Card ====', '==== Sensors ====',
+          foreach ($s in 'ShaderScope 1.2.0', '==== Graphics Card ====', '==== Sensors ====',
                          '==== DirectX 12 ====', '==== Shader Model ====', '==== Video ====',
                          '==== DirectX 11 ====', '==== Displays ====', 'Highest shader model',
                          'Shader Model 6.10', 'Agility SDK, bundled') {

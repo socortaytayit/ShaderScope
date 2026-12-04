@@ -269,6 +269,7 @@ enum HitId {
     kHitClose = 4,
     kHitRunBench = 5,
     kHitThumb = 6,
+    kHitSaveBench = 7,
     kHitTab0 = 100,
 };
 
@@ -292,6 +293,7 @@ struct BenchState {
     std::string stage;
     int percent = 0;
     std::vector<ss::BenchResult> results;
+    bool saved = false; // current results already appended to the history file
     std::atomic<bool> cancel{false};
     std::thread worker;
 };
@@ -764,6 +766,179 @@ float WrappedText(Painter& p, float x, float y, float w, const std::wstring& tex
     return h;
 }
 
+// ---------------------------------------------------------------------------------------
+// Saved benchmark history: %LOCALAPPDATA%\ShaderScope\benchmark-history.tsv
+// ---------------------------------------------------------------------------------------
+std::wstring HistoryPath() {
+    wchar_t base[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        return {};
+    }
+    std::wstring dir = std::wstring(base) + L"\\ShaderScope";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\benchmark-history.tsv";
+}
+
+std::vector<ss::HistoryRecord> LoadHistory() {
+    std::vector<ss::HistoryRecord> out;
+    const std::wstring path = HistoryPath();
+    HANDLE f = path.empty() ? INVALID_HANDLE_VALUE
+                            : CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    std::string text;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0) {
+        text.append(buf, got);
+    }
+    CloseHandle(f);
+    std::size_t start = 0;
+    while (start < text.size()) {
+        std::size_t end = text.find('\n', start);
+        if (end == std::string::npos) {
+            end = text.size();
+        }
+        std::string line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        ss::HistoryRecord r;
+        if (ss::ParseHistoryLine(line, r)) {
+            out.push_back(r);
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+std::vector<ss::HistoryRecord> g_history;
+
+double ResultNumber(const std::vector<ss::BenchResult>& results, const char* id) {
+    for (const ss::BenchResult& r : results) {
+        if (r.id == id && r.ok) {
+            return r.number;
+        }
+    }
+    return 0;
+}
+
+std::string DriverLabel() {
+    const std::string nv = FindValue("NVIDIA driver");
+    return nv.empty() ? FindValue("Driver version") : nv;
+}
+
+bool SaveHistory(const std::vector<ss::BenchResult>& results, const std::string& gpu) {
+    const std::wstring path = HistoryPath();
+    if (path.empty()) {
+        return false;
+    }
+    ss::HistoryRecord r;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char date[32];
+    std::snprintf(date, sizeof date, "%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    r.date = date;
+    r.gpu = gpu;
+    r.driver = DriverLabel();
+    r.version = SS_VERSION_STRING;
+    r.fp16Tflops = ResultNumber(results, "fp16-gemm") / 1e12;
+    r.fp32GemmTflops = ResultNumber(results, "fp32-gemm") / 1e12;
+    r.fp32Tflops = ResultNumber(results, "fp32-compute") / 1e12;
+    r.bandwidthGBs = ResultNumber(results, "bandwidth");
+    r.nbodyTflops = ResultNumber(results, "nbody") / 1e12;
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    GetFileSizeEx(f, &size);
+    std::string text;
+    if (size.QuadPart == 0) {
+        text = "# ShaderScope benchmark history: date, GPU, driver, version, FP16 tensor TFLOPS, "
+               "FP32 GEMM TFLOPS, FP32 compute TFLOPS, bandwidth GB/s, N-body TFLOPS\r\n";
+    }
+    text += ss::FormatHistoryLine(r) + "\r\n";
+    DWORD written = 0;
+    const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
+    CloseHandle(f);
+    return ok;
+}
+
+// Saved runs for one GPU, newest first.
+std::vector<ss::HistoryRecord> HistoryFor(const std::string& gpu) {
+    std::vector<ss::HistoryRecord> out;
+    for (auto it = g_history.rbegin(); it != g_history.rend(); ++it) {
+        if (it->gpu == gpu) {
+            out.push_back(*it);
+        }
+    }
+    return out;
+}
+
+void Button(Painter& p, D2D1_RECT_F r, const wchar_t* text, int id, bool primary);
+
+float HistoryCard(Painter& p, float x, float y, float w) {
+    const AdapterInfo* a = CurrentAdapter();
+    if (a == nullptr) {
+        return 0;
+    }
+    const float in = 14.0f;
+    const std::vector<ss::HistoryRecord> rows = HistoryFor(a->name);
+    const std::size_t shown = std::min<std::size_t>(rows.size(), 8);
+    const float h = in + 28.0f + (shown == 0 ? 20.0f : 24.0f + static_cast<float>(shown) * 26.0f) + in;
+    if (!p.Drawing()) {
+        return h;
+    }
+    p.Card(Rect(x, y, w, h));
+    CardTitle(p, x + in, y + in, w - 2 * in, "Saved results for this GPU");
+    const float ty = y + in + 28.0f;
+    if (shown == 0) {
+        p.Text(L"Nothing saved yet. Run the benchmark, then press Save results to compare later runs "
+               L"(for example after a driver update).",
+               F11, Rect(x + in, ty, w - 2 * in, 18.0f), kMuted);
+        return h;
+    }
+    // Columns: date, driver, tensor, FP32, bandwidth, N-body.
+    const float iw = w - 2 * in;
+    const float cols[] = {0.0f, 0.27f, 0.45f, 0.60f, 0.74f, 0.88f};
+    const wchar_t* heads[] = {L"Date", L"Driver", L"Tensor TF", L"FP32 TF", L"GB/s", L"N-body TF"};
+    for (int c = 0; c < 6; ++c) {
+        const float cx = x + in + iw * cols[c];
+        const float cw = (c < 5 ? iw * cols[c + 1] : iw) - iw * cols[c];
+        p.Text(heads[c], F11B, Rect(cx, ty, cw - 4.0f, 16.0f), kMuted,
+               c >= 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    p.Fill(Rect(x + in, ty + 20.0f, iw, 1.0f), kDivider);
+    for (std::size_t i = 0; i < shown; ++i) {
+        const ss::HistoryRecord& r = rows[i];
+        const ss::HistoryRecord* older = i + 1 < rows.size() ? &rows[i + 1] : nullptr;
+        const float ry = ty + 26.0f + static_cast<float>(i) * 26.0f;
+        const double vals[4] = {r.fp16Tflops, r.fp32Tflops, r.bandwidthGBs, r.nbodyTflops};
+        const double prev[4] = {older ? older->fp16Tflops : 0, older ? older->fp32Tflops : 0,
+                                older ? older->bandwidthGBs : 0, older ? older->nbodyTflops : 0};
+        p.Text(W(r.date), F12, Rect(x + in, ry, iw * cols[1] - 4.0f, 18.0f), kText);
+        p.Text(W(r.driver), F12, Rect(x + in + iw * cols[1], ry, iw * (cols[2] - cols[1]) - 4.0f, 18.0f), kText);
+        for (int c = 0; c < 4; ++c) {
+            const float cx = x + in + iw * cols[c + 2];
+            const float cw = (c + 3 < 6 ? iw * cols[c + 3] : iw) - iw * cols[c + 2];
+            D2D1_COLOR_F col = kText;
+            // Green / red when a run differs from the one before it by more than 2%.
+            if (prev[c] > 0 && vals[c] > 0) {
+                const double change = vals[c] / prev[c] - 1.0;
+                col = change > 0.02 ? kGoodFg : change < -0.02 ? kBadFg : kText;
+            }
+            p.Text(vals[c] > 0 ? W(ss::Fixed(vals[c], c == 2 ? 0 : 2, "")) : L"-", F12B, Rect(cx, ry, cw - 4.0f, 18.0f),
+                   col, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+    }
+    return h;
+}
+
 float BenchmarkView(Painter& p, float x, float y, float w) {
     std::lock_guard<std::mutex> guard(g_app.bench.lock);
     const BenchState& b = g_app.bench;
@@ -796,6 +971,17 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
             }
             p.Text(label, F12B, Rect(br.left, by + 8.0f, bw, 18.0f), b.running ? kText : kBg, DWRITE_TEXT_ALIGNMENT_CENTER);
             g_app.hits.push_back({kHitRunBench, br});
+            if (!b.running && !b.results.empty()) {
+                const wchar_t* saveLabel = b.saved ? L"Saved \x2713" : L"Save results";
+                const float sw = p.Measure(saveLabel, F12B).width + 36.0f;
+                const D2D1_RECT_F sr = Rect(br.right + 8.0f, by, sw, 34.0f);
+                if (b.saved) {
+                    p.Fill(sr, kGoodBg, 8.0f);
+                    p.Text(saveLabel, F12B, Rect(sr.left, by + 8.0f, sw, 18.0f), kGoodFg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else {
+                    Button(p, sr, saveLabel, kHitSaveBench, false);
+                }
+            }
             if (b.running) {
                 const float py = by + 34.0f + 12.0f;
                 p.Fill(Rect(x + in, py, w - 2 * in, 6.0f), kTrack, 3.0f);
@@ -823,7 +1009,7 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
         {"nbody", "Physics simulation (N-body gravity)", kGreen},
     };
     const float tw = (w - 8.0f) / 2.0f;
-    const float th = 110.0f;
+    const float th = 134.0f;
     if (p.Drawing()) {
         for (std::size_t i = 0; i < std::size(specs); ++i) {
             const ss::BenchResult* r = nullptr;
@@ -845,7 +1031,21 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
                 if (r->id != "tensor-speedup") {
                     p.Text(W(r->unit), F12B, Rect(tx + 18.0f + vw, ty + 42.0f, tw - vw - 30.0f, 18.0f), kMuted);
                 }
-                p.Text(W(r->detail), F11W, Rect(tx + 12.0f, ty + 68.0f, tw - 24.0f, 32.0f), kMuted);
+                p.Text(W(r->detail), F11W, Rect(tx + 12.0f, ty + 66.0f, tw - 24.0f, 32.0f), kMuted);
+                // Efficiency against the theoretical peak at the clocks seen during the test.
+                const int pct = ss::PeakPercent(*r);
+                const float by = ty + th - 30.0f;
+                if (pct >= 0) {
+                    const std::wstring label = W(std::to_string(pct) + "% ");
+                    const float lw = p.Measure(label, F11B).width;
+                    p.Text(label, F11B, Rect(tx + 12.0f, by, lw + 2.0f, 16.0f), kText);
+                    p.Text(W(r->peakNote), F11, Rect(tx + 12.0f + lw, by, tw - 24.0f - lw, 16.0f), kMuted);
+                    p.Fill(Rect(tx + 12.0f, by + 18.0f, tw - 24.0f, 5.0f), kTrack, 2.5f);
+                    p.Fill(Rect(tx + 12.0f, by + 18.0f, std::max(5.0f, (tw - 24.0f) * std::min(1.0f, static_cast<float>(pct) / 100.0f)), 5.0f),
+                           specs[i].accent, 2.5f);
+                } else if (r->id != "tensor-speedup") {
+                    p.Text(L"Peak unknown for this GPU", F11, Rect(tx + 12.0f, by + 6.0f, tw - 24.0f, 16.0f), kMuted);
+                }
             } else {
                 p.Text(r != nullptr ? W(r->value) : L"Not run yet", F12, Rect(tx + 12.0f, ty + 40.0f, tw - 24.0f, 18.0f),
                        r != nullptr ? kBadFg : kMuted);
@@ -854,12 +1054,15 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
     }
     cy += 3.0f * (th + 8.0f) + 2.0f;
 
+    cy += HistoryCard(p, x, cy, w) + 10.0f;
+
     // What Windows can and cannot measure.
     {
         const std::wstring note =
             L"Tensor core use shows in the FP16 vs FP32 speed-up: RTX Tensor cores make FP16 matrix math "
             L"several times faster. Windows has no live counter for Tensor-core activity, so the Sensors tab "
-            L"shows overall GPU, compute and memory load instead.";
+            L"shows overall GPU, compute and memory load instead. Peak percentages use the GPU and memory "
+            L"clocks measured during each test (NVIDIA, through NVML).";
         const float textH = p.Measure(note, F12W, w - 2 * in).height;
         const float h = in + 28.0f + textH + in;
         if (p.Drawing()) {
@@ -1066,6 +1269,7 @@ void LoadAdapter(int index) {
         std::lock_guard<std::mutex> guard(g_app.bench.lock);
         if (!g_app.bench.running) {
             g_app.bench.results.clear();
+            g_app.bench.saved = false;
         }
     }
     BuildTabs();
@@ -1095,13 +1299,14 @@ void StartBenchmark() {
         b.results.clear();
     }
     b.cancel = false;
-    ss::ComPtr<IDXGIAdapter1> adapter = a->adapter;
+    const AdapterInfo adapter = *a;
     HWND wnd = g_app.wnd;
+    b.saved = false;
     b.worker = std::thread([adapter, wnd]() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         BenchState& st = g_app.bench;
         std::vector<ss::BenchResult> results = ss::RunBenchmarks(
-            adapter.Get(),
+            adapter,
             [wnd](const std::string& stage, int pct) {
                 {
                     std::lock_guard<std::mutex> guard(g_app.bench.lock);
@@ -1138,7 +1343,11 @@ std::string BenchText(const std::vector<ss::BenchResult>& results) {
         if (name.size() < 44) {
             name.append(44 - name.size(), ' ');
         }
-        out += "  " + name + " " + (r.ok ? r.value + " " + r.unit + "  (" + r.detail + ")" : "FAILED: " + r.value) + "\n";
+        std::string line = r.ok ? r.value + " " + r.unit + "  (" + r.detail + ")" : "FAILED: " + r.value;
+        if (const int pct = ss::PeakPercent(r); pct >= 0) {
+            line += "  [" + std::to_string(pct) + "% " + r.peakNote + "]";
+        }
+        out += "  " + name + " " + line + "\n";
     }
     return out;
 }
@@ -1404,6 +1613,25 @@ void OnClick(int id) {
     case kHitClose:
         DestroyWindow(g_app.wnd);
         break;
+    case kHitSaveBench: {
+        std::vector<ss::BenchResult> results;
+        {
+            std::lock_guard<std::mutex> guard(g_app.bench.lock);
+            results = g_app.bench.results;
+        }
+        const AdapterInfo* a = CurrentAdapter();
+        if (a != nullptr && !results.empty()) {
+            if (SaveHistory(results, a->name)) {
+                std::lock_guard<std::mutex> guard(g_app.bench.lock);
+                g_app.bench.saved = true;
+            } else {
+                MessageBoxW(g_app.wnd, L"Could not save the results.", L"ShaderScope", MB_ICONWARNING);
+            }
+            g_history = LoadHistory();
+        }
+        Invalidate();
+        break;
+    }
     case kHitRunBench: {
         bool running = false;
         {
@@ -1608,7 +1836,7 @@ int RunCapture(const std::wstring& folder, bool withBenchmark) {
     SampleSensors(); // second sample for rate counters
     if (withBenchmark && CurrentAdapter() != nullptr) {
         std::atomic<bool> cancel{false};
-        std::vector<ss::BenchResult> r = ss::RunBenchmarks(CurrentAdapter()->adapter.Get(), nullptr, cancel);
+        std::vector<ss::BenchResult> r = ss::RunBenchmarks(*CurrentAdapter(), nullptr, cancel);
         std::lock_guard<std::mutex> guard(g_app.bench.lock);
         g_app.bench.results = std::move(r);
     }
@@ -1645,7 +1873,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         bool anyOk = false;
         for (const AdapterInfo& a : ss::EnumerateAdapters(opt.includeSoftware)) {
             std::atomic<bool> cancel{false};
-            const std::vector<ss::BenchResult> r = ss::RunBenchmarks(a.adapter.Get(), nullptr, cancel);
+            const std::vector<ss::BenchResult> r = ss::RunBenchmarks(a, nullptr, cancel);
             for (const ss::BenchResult& b : r) {
                 anyOk = anyOk || b.ok;
             }
@@ -1664,6 +1892,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     g_app.inst = inst;
     g_app.adapters = ss::EnumerateAdapters(opt.includeSoftware);
     LoadAdapter(opt.gpu);
+    if (opt.capturePath.empty()) {
+        g_history = LoadHistory();
+    }
 
     if (!opt.capturePath.empty()) {
         code = RunCapture(opt.capturePath, opt.withBenchmark);
