@@ -192,6 +192,45 @@ double PeakTensorFp16(unsigned cudaCores, const std::string& a, double gpuMHz) {
 double PeakBandwidth(double memMHz, unsigned busWidthBits) { return memMHz * 1e6 * 2.0 * busWidthBits / 8.0; }
 
 namespace {
+std::string Num(double v, int decimals) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%.*f", decimals, v);
+    return buf;
+}
+} // namespace
+
+std::string PowerLine(double avgW, double peakW, double number, bool flops) {
+    if (avgW <= 0) {
+        return {};
+    }
+    const char* dot = " \xC2\xB7 ";
+    std::string out = Num(avgW, 0) + " W avg";
+    if (peakW > 0) {
+        out += dot + Num(peakW, 0) + " W peak";
+    }
+    if (number > 0) {
+        if (flops) {
+            const double g = number / 1e9 / avgW;
+            out += dot + Num(g, g >= 100 ? 0 : 1) + " GFLOPS/W";
+        } else {
+            out += dot + Num(number / avgW, 2) + " GB/s per W";
+        }
+    }
+    return out;
+}
+
+std::string PowerLimitLine(double peakW, double limitW) {
+    if (peakW <= 0) {
+        return {};
+    }
+    std::string out = "Peak board power " + Num(peakW, 0) + " W";
+    if (limitW > 0) {
+        out += " of " + Num(limitW, 0) + " W limit (" + Num(peakW / limitW * 100.0, 0) + "%)";
+    }
+    return out;
+}
+
+namespace {
 std::string Clean(std::string s) {
     for (char& c : s) {
         if (c == '\t' || c == '\n' || c == '\r') {

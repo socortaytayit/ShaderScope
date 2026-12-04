@@ -74,6 +74,13 @@ double PeakTensorFp16(unsigned cudaCores, const std::string& architecture, doubl
 // Memory bytes/s. NVML reports GDDR6/6X/7 memory clocks at half the data rate.
 double PeakBandwidth(double memMHz, unsigned busWidthBits);
 
+// ---- Board power during a test ---------------------------------------------------------
+// "112 W avg Â· 158 W peak Â· 58.6 GFLOPS/W". `number` is the result in FLOP/s when
+// `flops` is true, else GB/s (efficiency then in GB/s per W). Empty when avgW <= 0.
+std::string PowerLine(double avgW, double peakW, double number, bool flops);
+// "Peak board power 162 W of 160 W limit (101%)"; empty when peakW <= 0. limitW <= 0: no limit part.
+std::string PowerLimitLine(double peakW, double limitW);
+
 // ---- Saved benchmark history (one tab-separated line per run) -------------------------
 struct HistoryRecord {
     std::string date;     // "2026-12-04 22:54"

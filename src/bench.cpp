@@ -189,23 +189,33 @@ struct Sustained {
 class ClockSampler {
 public:
     explicit ClockSampler(const AdapterInfo& a) : a_(a) {}
-    void Reset() { gpu_ = mem_ = 0, count_ = 0; }
+    void Reset() { gpu_ = mem_ = watts_ = peakW_ = 0, count_ = powerCount_ = 0; }
     void Sample() {
         NvmlLive live;
         if (Nvml::Instance().ReadLive(a_, live) && live.graphicsClock > 0) {
             gpu_ += live.graphicsClock;
             mem_ += live.memoryClock;
             ++count_;
+            if (live.hasPower && live.powerW > 0) {
+                watts_ += live.powerW;
+                peakW_ = std::max(peakW_, static_cast<double>(live.powerW));
+                ++powerCount_;
+            }
         }
     }
     double GpuMHz() const { return count_ > 0 ? gpu_ / count_ : 0; }
     double MemMHz() const { return count_ > 0 ? mem_ / count_ : 0; }
+    double AvgW() const { return powerCount_ > 0 ? watts_ / powerCount_ : 0; }
+    double PeakW() const { return peakW_; }
 
 private:
     const AdapterInfo& a_;
     double gpu_ = 0;
     double mem_ = 0;
     int count_ = 0;
+    double watts_ = 0;
+    double peakW_ = 0;
+    int powerCount_ = 0;
 };
 
 ClockSampler* g_sampler = nullptr; // set by RunBenchmarks for the duration of a run
@@ -959,6 +969,11 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         r.peakNote = "of " + v + " " + u + " peak at " + WithThousands(static_cast<unsigned long long>(mhz + 0.5)) +
                      (bandwidth ? " MHz memory" : " MHz");
     };
+    // Board power seen during the last sustained test.
+    const auto setPower = [&](BenchResult& r) {
+        r.avgW = sampler.AvgW();
+        r.peakW = sampler.PeakW();
+    };
     const auto step = [&](const char* stage, int pct) {
         if (progress) {
             progress(stage, pct);
@@ -988,12 +1003,13 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         UINT n = 0;
         if (ok12 && GemmBench(g12, dml, true, cancel, s, n)) {
             fp16 = s.rate;
-            BenchResult r{"fp16-gemm", "Tensor / neural (FP16 matrix multiply)", "", "", "", fp16, true, 0, {}};
+            BenchResult r{"fp16-gemm", "Tensor / neural (FP16 matrix multiply)", "", "", "", fp16, true, 0, {}, 0, 0};
             FormatFlops(fp16, r.value, r.unit);
             r.detail = std::to_string(n) + "\xC2\xB3 GEMM, " + SustainedDetail(s) + ", DirectML " + dml.version;
             if (haveSpec) {
                 setPeak(r, PeakTensorFp16(spec.cores, spec.architecture, sampler.GpuMHz()), false);
             }
+            setPower(r);
             out.push_back(r);
         } else {
             out.push_back(Failed("fp16-gemm", "Tensor / neural (FP16 matrix multiply)",
@@ -1004,18 +1020,19 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         }
         if (ok12 && GemmBench(g12, dml, false, cancel, s, n)) {
             fp32 = s.rate;
-            BenchResult r{"fp32-gemm", "Neural baseline (FP32 matrix multiply)", "", "", "", fp32, true, 0, {}};
+            BenchResult r{"fp32-gemm", "Neural baseline (FP32 matrix multiply)", "", "", "", fp32, true, 0, {}, 0, 0};
             FormatFlops(fp32, r.value, r.unit);
             r.detail = std::to_string(n) + "\xC2\xB3 GEMM, " + SustainedDetail(s) + ", DirectML " + dml.version;
             if (haveSpec) {
                 setPeak(r, PeakFp32(spec.cores, sampler.GpuMHz()), false);
             }
+            setPower(r);
             out.push_back(r);
         } else {
             out.push_back(Failed("fp32-gemm", "Neural baseline (FP32 matrix multiply)", "DirectML could not run FP32 GEMM"));
         }
         if (fp16 > 0 && fp32 > 0) {
-            BenchResult r{"tensor-speedup", "Tensor speed-up (FP16 vs FP32)", "", "x", "", fp16 / fp32, true, 0, {}};
+            BenchResult r{"tensor-speedup", "Tensor speed-up (FP16 vs FP32)", "", "x", "", fp16 / fp32, true, 0, {}, 0, 0};
             char buf[32];
             std::snprintf(buf, sizeof buf, "%.1f", fp16 / fp32);
             r.value = buf;
@@ -1032,11 +1049,12 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
     Sustained s;
     std::string detail;
     if (ok11 && Fp32Bench(g11, cancel, s, detail)) {
-        BenchResult r{"fp32-compute", "FP32 shader compute", "", "", detail + ", " + SustainedDetail(s), s.rate, true, 0, {}};
+        BenchResult r{"fp32-compute", "FP32 shader compute", "", "", detail + ", " + SustainedDetail(s), s.rate, true, 0, {}, 0, 0};
         FormatFlops(s.rate, r.value, r.unit);
         if (haveSpec) {
             setPeak(r, PeakFp32(spec.cores, sampler.GpuMHz()), false);
         }
+        setPower(r);
         out.push_back(r);
     } else {
         out.push_back(Failed("fp32-compute", "FP32 shader compute", ok11 ? "Compute shader failed" : "No Direct3D 11 device"));
@@ -1048,10 +1066,11 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         char buf[32];
         std::snprintf(buf, sizeof buf, "%.1f", s.rate / 1e9);
         BenchResult r{"bandwidth", "Memory bandwidth", buf, "GB/s", "128 MB read + write, " + SustainedDetail(s),
-                      s.rate / 1e9, true, 0, {}};
+                      s.rate / 1e9, true, 0, {}, 0, 0};
         if (haveSpec && spec.busWidth > 0) {
             setPeak(r, PeakBandwidth(sampler.MemMHz(), spec.busWidth), true);
         }
+        setPower(r);
         out.push_back(r);
     } else {
         out.push_back(Failed("bandwidth", "Memory bandwidth", "Compute shader failed"));
@@ -1067,7 +1086,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
                              "Result check failed: the driver returned wrong forces"));
     } else if (ran) {
         const double flops = s.rate * 20.0; // standard N-body convention: 20 FLOPs per interaction
-        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", flops, true, 0, {}};
+        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", flops, true, 0, {}, 0, 0};
         FormatFlops(flops, r.value, r.unit);
         char buf[96];
         std::snprintf(buf, sizeof buf, "%.1f G interactions/s, %s bodies, ", s.rate / 1e9, WithThousands(bodies).c_str());
@@ -1075,6 +1094,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         if (haveSpec) {
             setPeak(r, PeakFp32(spec.cores, sampler.GpuMHz()), false);
         }
+        setPower(r);
         out.push_back(r);
     } else {
         out.push_back(Failed("nbody", "Physics simulation (N-body gravity)", "Compute shader failed"));

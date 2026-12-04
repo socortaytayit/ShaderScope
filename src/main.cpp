@@ -39,8 +39,10 @@
 
 #include "bench.h"
 #include "gpu_info.h"
+#include "nvml.h"
 #include "sensors.h"
 #include "version.h"
+#include "watch.h"
 
 // ---------------------------------------------------------------------------------------
 // Agility SDK opt-in: the D3D12 loader reads these exports from the .exe.
@@ -270,6 +272,8 @@ enum HitId {
     kHitRunBench = 5,
     kHitThumb = 6,
     kHitSaveBench = 7,
+    kHitWatchGalaxy = 8,
+    kHitWatchNeural = 9,
     kHitTab0 = 100,
 };
 
@@ -294,6 +298,7 @@ struct BenchState {
     int percent = 0;
     std::vector<ss::BenchResult> results;
     bool saved = false; // current results already appended to the history file
+    double powerLimitW = 0; // board power limit of the GPU the results came from (NVML)
     std::atomic<bool> cancel{false};
     std::thread worker;
 };
@@ -940,6 +945,23 @@ float HistoryCard(Painter& p, float x, float y, float w) {
     return h;
 }
 
+double PowerLimitFor(const AdapterInfo& a) {
+    ss::NvmlStatic spec;
+    return ss::Nvml::Instance().ReadStatic(a, spec) ? spec.powerLimitW : 0.0;
+}
+
+double RunPeakW(const std::vector<ss::BenchResult>& results) {
+    double peak = 0;
+    for (const ss::BenchResult& r : results) {
+        peak = std::max(peak, r.peakW);
+    }
+    return peak;
+}
+
+std::string PowerLineFor(const ss::BenchResult& r) {
+    return ss::PowerLine(r.avgW, r.peakW, r.number, r.id != "bandwidth");
+}
+
 float BenchmarkView(Painter& p, float x, float y, float w) {
     std::lock_guard<std::mutex> guard(g_app.bench.lock);
     const BenchState& b = g_app.bench;
@@ -954,7 +976,9 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
             L"Warms the GPU up to boost clocks, then measures each test for about 3 seconds: about 30 "
             L"seconds in all. Close games and other GPU work first for stable numbers.";
         const float textH = p.Measure(intro, F12W, w - 2 * in).height;
-        const float h = in + 28.0f + textH + 14.0f + 34.0f + (b.running ? 34.0f : 0.0f) + in;
+        const std::string limitLine = b.running ? std::string() : ss::PowerLimitLine(RunPeakW(b.results), b.powerLimitW);
+        const float h = in + 28.0f + textH + 14.0f + 34.0f + (b.running ? 34.0f : 0.0f) +
+                        (limitLine.empty() ? 0.0f : 26.0f) + in;
         if (p.Drawing()) {
             p.Card(Rect(x, cy, w, h), 14.0f);
             CardTitle(p, x + in, cy + in, w - 2 * in, "GPU benchmark");
@@ -991,6 +1015,35 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
                 p.Text(W(b.stage + "  (" + std::to_string(b.percent) + "%)"), F11,
                        Rect(x + in, py + 10.0f, w - 2 * in, 16.0f), kMuted);
             }
+            if (!limitLine.empty()) {
+                // At or above the limit means the card was power-throttled during the run.
+                const bool capped = b.powerLimitW > 0 && RunPeakW(b.results) >= b.powerLimitW * 0.97;
+                const std::wstring note = W(limitLine) + (capped ? L"  \x2014  power-limited" : L"");
+                p.Text(note, F11B, Rect(x + in, by + 34.0f + 10.0f, w - 2 * in, 16.0f), capped ? kOrangeFg : kMuted);
+            }
+        }
+        cy += h + 10.0f;
+    }
+
+    // Live visualisations in their own window.
+    {
+        const std::wstring text =
+            L"See the work being done: a galaxy collision computed with the same N-body gravity math as the "
+            L"physics test, and art painted pixel by pixel by a neural network running through DirectML on "
+            L"Tensor cores. Live FPS, GPU time, TFLOPS, clock and watts.";
+        const float textH = p.Measure(text, F12W, w - 2 * in).height;
+        const float h = in + 28.0f + textH + 14.0f + 34.0f + in;
+        if (p.Drawing()) {
+            p.Card(Rect(x, cy, w, h), 14.0f);
+            CardTitle(p, x + in, cy + in, w - 2 * in, "Watch it live");
+            WrappedText(p, x + in, cy + in + 28.0f, w - 2 * in, text, kMuted);
+            const float by = cy + in + 28.0f + textH + 14.0f;
+            const wchar_t* g = L"Galaxy (physics)";
+            const wchar_t* n = L"Neural art (AI)";
+            const float gw = p.Measure(g, F12B).width + 36.0f;
+            const float nw = p.Measure(n, F12B).width + 36.0f;
+            Button(p, Rect(x + in, by, gw, 34.0f), g, kHitWatchGalaxy, false);
+            Button(p, Rect(x + in + gw + 8.0f, by, nw, 34.0f), n, kHitWatchNeural, false);
         }
         cy += h + 10.0f;
     }
@@ -1010,7 +1063,7 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
         {"nbody", "Physics simulation (N-body gravity)", kGreen},
     };
     const float tw = (w - 8.0f) / 2.0f;
-    const float th = 134.0f;
+    const float th = 152.0f;
     if (p.Drawing()) {
         for (std::size_t i = 0; i < std::size(specs); ++i) {
             const ss::BenchResult* r = nullptr;
@@ -1033,6 +1086,10 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
                     p.Text(W(r->unit), F12B, Rect(tx + 18.0f + vw, ty + 42.0f, tw - vw - 30.0f, 18.0f), kMuted);
                 }
                 p.Text(W(r->detail), F11W, Rect(tx + 12.0f, ty + 66.0f, tw - 24.0f, 32.0f), kMuted);
+                // Board power during the test and work per watt.
+                if (const std::string pw = PowerLineFor(*r); !pw.empty() && r->id != "tensor-speedup") {
+                    p.Text(W(pw), F11B, Rect(tx + 12.0f, ty + 100.0f, tw - 24.0f, 16.0f), kOrangeFg);
+                }
                 // Efficiency against the theoretical peak at the clocks seen during the test.
                 const int pct = ss::PeakPercent(*r);
                 const float by = ty + th - 30.0f;
@@ -1320,6 +1377,7 @@ void StartBenchmark() {
         {
             std::lock_guard<std::mutex> guard(st.lock);
             st.results = std::move(results);
+            st.powerLimitW = PowerLimitFor(adapter);
             st.running = false;
         }
         PostMessageW(wnd, WM_BENCH_UPDATE, 0, 0);
@@ -1337,7 +1395,7 @@ void StopBenchmark() {
 // ---------------------------------------------------------------------------------------
 // Reports
 // ---------------------------------------------------------------------------------------
-std::string BenchText(const std::vector<ss::BenchResult>& results) {
+std::string BenchText(const std::vector<ss::BenchResult>& results, double powerLimitW) {
     std::string out;
     for (const ss::BenchResult& r : results) {
         std::string name = r.name;
@@ -1348,7 +1406,15 @@ std::string BenchText(const std::vector<ss::BenchResult>& results) {
         if (const int pct = ss::PeakPercent(r); pct >= 0) {
             line += "  [" + std::to_string(pct) + "% " + r.peakNote + "]";
         }
+        if (r.ok) {
+            if (const std::string pw = PowerLineFor(r); !pw.empty()) {
+                line += "  {" + pw + "}";
+            }
+        }
         out += "  " + name + " " + line + "\n";
+    }
+    if (const std::string lim = ss::PowerLimitLine(RunPeakW(results), powerLimitW); !lim.empty()) {
+        out += "  " + lim + "\n";
     }
     return out;
 }
@@ -1379,7 +1445,7 @@ std::string BuildReport(const std::vector<AdapterInfo>& adapters, const std::vec
         pages.insert(pages.begin() + 1, std::move(live));
         out += ss::RenderReport("\n######## GPU " + std::to_string(i) + ": " + adapters[i].name + " ########\n", pages);
         if (bench != nullptr && !bench->empty()) {
-            out += "\n==== Benchmark ====\n\n" + BenchText(*bench);
+            out += "\n==== Benchmark ====\n\n" + BenchText(*bench, PowerLimitFor(adapters[i]));
         }
     }
     return out;
@@ -1440,7 +1506,7 @@ void CopyTab() {
         }
     } else {
         std::lock_guard<std::mutex> guard(g_app.bench.lock);
-        text = BenchText(g_app.bench.results);
+        text = BenchText(g_app.bench.results, g_app.bench.powerLimitW);
     }
     std::wstring w;
     for (const wchar_t ch : W(text)) {
@@ -1614,6 +1680,12 @@ void OnClick(int id) {
     case kHitClose:
         DestroyWindow(g_app.wnd);
         break;
+    case kHitWatchGalaxy:
+    case kHitWatchNeural:
+        if (const AdapterInfo* a = CurrentAdapter(); a != nullptr) {
+            ss::OpenWatch(*a, id == kHitWatchGalaxy ? ss::WatchScene::Galaxy : ss::WatchScene::Neural);
+        }
+        break;
     case kHitSaveBench: {
         std::vector<ss::BenchResult> results;
         {
@@ -1782,6 +1854,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(wnd, kSensorTimer);
         StopBenchmark();
+        ss::CloseWatch();
         PostQuitMessage(0);
         return 0;
     default:
@@ -1840,6 +1913,7 @@ int RunCapture(const std::wstring& folder, bool withBenchmark) {
         std::vector<ss::BenchResult> r = ss::RunBenchmarks(*CurrentAdapter(), nullptr, cancel);
         std::lock_guard<std::mutex> guard(g_app.bench.lock);
         g_app.bench.results = std::move(r);
+        g_app.bench.powerLimitW = PowerLimitFor(*CurrentAdapter());
     }
     int saved = 0;
     for (int i = 0; i < static_cast<int>(g_app.tabs.size()); ++i) {
@@ -1853,7 +1927,28 @@ int RunCapture(const std::wstring& folder, bool withBenchmark) {
             ++saved;
         }
     }
-    return saved == static_cast<int>(g_app.tabs.size()) ? 0 : 1;
+    int expected = static_cast<int>(g_app.tabs.size());
+    if (withBenchmark && CurrentAdapter() != nullptr) {
+        // The Watch window's two scenes, rendered offscreen; reasons for failures go to a text file.
+        const std::pair<ss::WatchScene, const wchar_t*> scenes[] = {{ss::WatchScene::Galaxy, L"Watch-Galaxy"},
+                                                                    {ss::WatchScene::Neural, L"Watch-Neural-art"}};
+        std::string errors;
+        for (const auto& [scene, label] : scenes) {
+            ++expected;
+            wchar_t file[MAX_PATH];
+            std::swprintf(file, MAX_PATH, L"%ls\\%02d-%ls.png", folder.c_str(), expected, label);
+            std::string why;
+            if (ss::CaptureWatch(*CurrentAdapter(), scene, file, why)) {
+                ++saved;
+            } else {
+                errors += ss::Narrow(label) + ": " + why + "\n";
+            }
+        }
+        if (!errors.empty()) {
+            WriteUtf8File(folder + L"\\watch-errors.txt", errors);
+        }
+    }
+    return saved == expected ? 0 : 1;
 }
 
 } // namespace
@@ -1878,7 +1973,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
             for (const ss::BenchResult& b : r) {
                 anyOk = anyOk || b.ok;
             }
-            out += "\n[" + a.name + "]\n" + BenchText(r);
+            out += "\n[" + a.name + "]\n" + BenchText(r, PowerLimitFor(a));
         }
         code = WriteUtf8File(opt.benchPath, out) && anyOk ? 0 : 1;
         CoUninitialize();

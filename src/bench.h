@@ -24,6 +24,8 @@ struct BenchResult {
     bool ok = false;     // false: value holds the reason it could not run
     double peak = 0;     // theoretical peak in the same unit as `number` (0 = unknown)
     std::string peakNote; // "of 59.3 TFLOPS peak at 1,932 MHz"
+    double avgW = 0;      // average board power during the test (NVML; 0 = unknown)
+    double peakW = 0;     // highest board power sample during the test
 };
 
 // stage text and 0-100 progress
@@ -32,7 +34,8 @@ using BenchProgress = std::function<void(const std::string& stage, int percent)>
 // Runs every benchmark on one adapter. Blocking: call it from a worker thread.
 // Each test sizes itself so a single GPU submission stays well under the Windows
 // GPU timeout (2 s), so it is safe on slow and software adapters too.
-// Theoretical peaks use the clocks NVML reports while each test runs (NVIDIA only).
+// Theoretical peaks use the clocks NVML reports while each test runs, and board power is
+// sampled the same way (NVIDIA only).
 std::vector<BenchResult> RunBenchmarks(const AdapterInfo& adapter, const BenchProgress& progress,
                                        const std::atomic<bool>& cancel);
 

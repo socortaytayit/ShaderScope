@@ -1,8 +1,10 @@
 // ShaderScope — unit tests for the pure formatting helpers (ISO C++20, any platform).
+#include <cmath>
 #include <cstdio>
 #include <string>
 
 #include "format.h"
+#include "scenes.h"
 
 namespace {
 
@@ -95,7 +97,7 @@ int main() {
     Expect(PcieGenName(9), "PCIe (speed code 9)", "PCIe unknown");
 
     // Theoretical peaks: RTX 2060 (Turing, 1,920 cores, 30 SMs, 192-bit GDDR6 at 14 Gbps).
-    const auto near = [](double got, double want) { return got > want * 0.999 && got < want * 1.001; };
+    const auto near = [](double got, double want) { return std::fabs(got - want) <= std::fabs(want) * 0.001; };
     Expect(near(PeakFp32(1920, 1680), 6.4512e12), "FP32 peak 2060 @1680");
     Expect(CoresPerSm("Turing") == 64 && CoresPerSm("Ampere") == 128 && CoresPerSm("Blackwell") == 128,
            "cores per SM");
@@ -105,6 +107,16 @@ int main() {
     Expect(PeakTensorFp16(1280, "Pascal", 1700) == 0, "Pascal has no Tensor cores");
     Expect(near(PeakBandwidth(7000, 192), 336e9), "bandwidth 2060 stock");
     Expect(near(PeakBandwidth(7752, 192), 372.096e9), "bandwidth 2060 memory OC");
+
+    // Board power lines.
+    Expect(PowerLine(112.4, 158.2, 6.55e12, true), "112 W avg \xC2\xB7 158 W peak \xC2\xB7 58.3 GFLOPS/W", "power line flops");
+    Expect(PowerLine(50, 60, 7.5e12, true), "50 W avg \xC2\xB7 60 W peak \xC2\xB7 150 GFLOPS/W", "power line >=100 no decimals");
+    Expect(PowerLine(120, 130, 334.1, false), "120 W avg \xC2\xB7 130 W peak \xC2\xB7 2.78 GB/s per W", "power line bandwidth");
+    Expect(PowerLine(0, 0, 1e12, true), "", "power line without power");
+    Expect(PowerLine(100, 0, 0, true), "100 W avg", "power line avg only");
+    Expect(PowerLimitLine(161.6, 160), "Peak board power 162 W of 160 W limit (101%)", "power limit line");
+    Expect(PowerLimitLine(90, 0), "Peak board power 90 W", "power limit unknown");
+    Expect(PowerLimitLine(0, 160), "", "power limit nothing measured");
 
     // Benchmark history lines round-trip; tabs in names cannot break the format.
     HistoryRecord h;
@@ -125,6 +137,61 @@ int main() {
            "history numbers");
     Expect(!ParseHistoryLine("# date\tgpu", back), "history header ignored");
     Expect(!ParseHistoryLine("a\tb\tc\td\tx\t1\t2\t3\t4", back), "history bad number rejected");
+
+    // Watch scenes: generator, FP16, galaxy and neural-art setup match the design prototype.
+    {
+        using namespace ss::scenes;
+        Lcg r(1234);
+        const double u0 = r.Uniform(), u1 = r.Uniform(), u2 = r.Uniform();
+        Expect(near(u0, 0.7143076658248901) && near(u1, 0.2070130705833435) && near(u2, 0.7495418190956116),
+               "lcg sequence");
+        Expect(std::fabs(r.Normal() - 0.4800106939383277) < 1e-9, "lcg normal");
+
+        Expect(ToHalf(1.0f) == 0x3C00 && ToHalf(0.5f) == 0x3800 && ToHalf(-2.0f) == 0xC000, "half basics");
+        Expect(ToHalf(65504.0f) == 0x7BFF && ToHalf(1e6f) == 0x7C00, "half max / overflow");
+        Expect(ToHalf(0.0f) == 0 && ToHalf(5.96046448e-8f) == 0x0001, "half zero / smallest subnormal");
+        Expect(FromHalf(0x3555) > 0.333f && FromHalf(0x3555) < 0.3334f, "half 1/3");
+        bool roundTrip = true;
+        for (unsigned h = 0; h < 0x7C00; ++h) {
+            roundTrip = roundTrip && ToHalf(FromHalf(static_cast<std::uint16_t>(h))) == h;
+        }
+        Expect(roundTrip, "half round-trip of every finite value");
+
+        const GalaxyState g = MakeGalaxyPair(7, 4100);
+        Expect(g.pos.size() == 4096 && g.vel.size() == 4096, "galaxy bodies rounded to 256");
+        Expect(RoundBodies(100) == 512, "galaxy minimum bodies");
+        double mass = 0;
+        for (const auto& p : g.pos) {
+            mass += p[3];
+        }
+        Expect(std::fabs(mass - 2.0) < 1e-3, "galaxy total mass 2");
+        Expect(g.pos[0][3] == kCoreMass && g.pos[2048][3] == kCoreMass, "galaxy cores");
+        Expect(g.pos[0][0] < -1.0f && g.pos[2048][0] > 1.0f, "galaxies start apart");
+
+        const Cppn net = MakeCppn(1234);
+        Expect(net.weights.size() == kCppnLayers, "cppn layer count");
+        Expect(net.weights[0].size() == 8 * 128 && net.weights.back().size() == 128 * 4, "cppn shapes");
+        Expect(std::fabs(net.weights[0][0] - 0.19345849752426147) < 1e-6 &&
+                   std::fabs(net.weights.back()[127 * 4 + 3] - -0.42723801732063293) < 1e-6,
+               "cppn weights match prototype");
+        const std::vector<float> bias = CppnBias(net, 3.0);
+        Expect(std::fabs(bias[0] - -0.7442941581848092) < 1e-4 && std::fabs(bias[127] - -0.3098327581333024) < 1e-4,
+               "cppn bias");
+        const double x = 0.3, y = -0.4, rr = std::sqrt(x * x + y * y);
+        const float f[8] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(rr),
+                            static_cast<float>(std::sin(4 * x + 2 * y)), static_cast<float>(std::cos(5 * y - 1.5 * x)),
+                            static_cast<float>(std::sin(6 * rr)), static_cast<float>(std::cos(3 * x * y)), 0.5f};
+        const auto px = CppnPixel(net, f, bias);
+        Expect(std::fabs(px[0] - 0.16688720) < 2e-4 && std::fabs(px[1] - 0.36204604) < 2e-4 &&
+                   std::fabs(px[2] - 0.28412748) < 2e-4 && std::fabs(px[3] - 0.93630498) < 2e-4,
+               "cppn pixel matches prototype");
+        const std::vector<float> feat = CppnFeatures(16, 9);
+        Expect(feat.size() == 16 * 9 * 8, "cppn features size");
+        Expect(near(feat[0], -16.0 / 9.0) && near(feat[1], -1.0) && feat[7] == 0.5f, "cppn first pixel features");
+        Expect(near(CppnFlopsPerFrame(960, 540), 2.0 * 99840 * 960 * 540), "cppn flops per frame");
+        Expect(std::string(PaletteAt(0).name) == "Nebula" && std::string(PaletteAt(-1).name) == "Ember",
+               "palette wrap");
+    }
 
     // Report layout.
     const std::vector<Page> pages = {

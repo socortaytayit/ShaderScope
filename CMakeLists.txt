@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ShaderScope VERSION 1.2.0 LANGUAGES CXX)
+project(ShaderScope VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ option(SHADERSCOPE_TESTS_ONLY "Build only the platform-independent unit tests" O
 # ---------------------------------------------------------------------------------------
 # Unit tests for the pure formatting code (build and run on any OS).
 # ---------------------------------------------------------------------------------------
-add_executable(shaderscope_tests tests/test_format.cpp src/format.cpp)
+add_executable(shaderscope_tests tests/test_format.cpp src/format.cpp src/scenes.cpp)
 target_include_directories(shaderscope_tests PRIVATE src)
 if(MSVC)
     target_compile_options(shaderscope_tests PRIVATE /permissive- /Zc:__cplusplus /W4 /WX /utf-8)
@@ -54,6 +54,8 @@ add_executable(ShaderScope WIN32
     src/nvml.cpp
     src/bench.cpp
     src/format.cpp
+    src/scenes.cpp
+    src/watch.cpp
     src/guids.cpp
     res/shaderscope.rc
 )

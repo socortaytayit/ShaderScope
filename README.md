@@ -21,11 +21,26 @@ so a newer Agility SDK can be dropped into the `D3D12` folder without rebuilding
 | **Video** | Every hardware decode profile the driver reports (H.264, HEVC 8/10/12-bit, 4:2:2, 4:4:4, VP9, AV1, ...) with its maximum resolution, and H.264/HEVC/AV1 hardware encode |
 | **DirectX 11** | Feature level, threading, 11.1-11.4 options |
 | **Displays** | Each monitor: name, connection (HDMI/DisplayPort), resolution, refresh rate, bit depth, HDR state, luminance; variable refresh (tearing) support |
-| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s), checked against a CPU reference. A 3-second warm-up brings the GPU to boost clocks, then each test is measured for about 3 seconds of GPU time (about 30 seconds in all) and shows its run-to-run spread; each GPU submission stays far below the Windows GPU timeout |
+| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s), checked against a CPU reference. A 3-second warm-up brings the GPU to boost clocks, then each test is measured for about 3 seconds of GPU time (about 30 seconds in all) and shows its run-to-run spread; each GPU submission stays far below the Windows GPU timeout. Every tile shows its share of the theoretical peak at the measured clock and, on NVIDIA, the **board power** during the test (average, peak and GFLOPS per watt); the run's peak power is compared with the card's power limit, so power throttling is visible |
 
 Values are coloured: green = supported, red = not supported, grey = not reported by the driver.
 **Ctrl+C** copies the current tab as text, **Ctrl+Tab** switches tabs, **F5** refreshes, and
 **Save Report** writes everything (with benchmark results, if run) to a text file.
+
+### Watch window
+
+**Watch it live** on the Benchmark tab opens a separate window with two real-time scenes and a
+HUD with FPS, GPU time per frame, TFLOPS, GPU clock, watts, temperature and load:
+
+* **Galaxy** (physics): two disk galaxies collide, merge and throw out tidal tails. Every body
+  pulls on every other body each step, using the same tiled N-body kernel as the benchmark
+  (Direct3D 11 compute), drawn as glowing particles. 32,768 bodies by default (`+`/`-`: 4,096
+  to 131,072), drag to rotate, mouse wheel to zoom.
+* **Neural art** (AI): a small neural network (8 inputs, 7 layers of 128, 4 outputs) computes
+  every pixel, about 100 GFLOP per frame in FP16 matrix multiplies through DirectML, on Tensor
+  cores where the GPU has them. `P` changes the palette, `N` makes a new network.
+
+Keys: `1`/`2` scene, `Space` pause, `R` restart, `F11` full screen, `Esc` close.
 
 Windows has no live counter for Tensor-core activity, so ShaderScope shows Tensor use through
 the FP16 vs FP32 matrix-multiply speed-up in the Benchmark tab.
@@ -42,7 +57,7 @@ Command line:
 |---|---|
 | `--report <file>` | Write a text report of every GPU and exit |
 | `--benchmark <file>` | Run the benchmarks on every GPU, write the results and exit |
-| `--capture <folder>` | Save a PNG of every tab and exit |
+| `--capture <folder>` | Save a PNG of every tab and exit (with `--with-benchmark`, also one of each Watch scene) |
 | `--with-benchmark` | With `--capture`: run the benchmark first |
 | `--gpu <n>` | Start on adapter *n* (0 = first) |
 | `--include-software` | Also list the WARP software adapter |
