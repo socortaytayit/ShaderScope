@@ -12,3 +12,4 @@
 #include <devpkey.h>
 #include <pciprop.h>
 #include <wincodec.h>
+#include <dxgi1_6.h>

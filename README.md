@@ -1,7 +1,8 @@
 # ShaderScope
 
-A GPU and DirectX feature inspector for Windows, in the spirit of GPU-Z, focused on
-**everything DirectX 12 can tell you**: including the **newest shader models**.
+A GPU and DirectX feature inspector and benchmark for Windows, in the spirit of GPU-Z,
+focused on **everything DirectX 12 can tell you**, including the **newest shader models**,
+with a modern dark dashboard UI drawn with Direct2D.
 
 GPU-Z and dxdiag query the D3D12 runtime built into Windows, which stops at Shader Model 6.8.
 ShaderScope bundles the **DirectX 12 Agility SDK 1.621** runtime, so it reports what your
@@ -13,28 +14,36 @@ so a newer Agility SDK can be dropped into the `D3D12` folder without rebuilding
 
 | Tab | What it shows |
 |---|---|
-| **Graphics Card** | Name, vendor, device/subsystem IDs, memory, driver version and date (plus the NVIDIA marketing version), PCIe link (current and maximum), DirectX support, shader model, DXR/mesh/VRS/sampler feedback/work graphs/LinAlg tiers, Resizable BAR, hardware-accelerated GPU scheduling. NVIDIA: BIOS, CUDA compute capability, cores, bus width, clocks, power limits (NVML) |
-| **Sensors** | Live, with min/max: GPU/memory/video clock, temperature, fan, board power, GPU/memory controller/encoder/decoder load, VRAM, PCIe link, P-state (NVIDIA via NVML), plus 3D/compute/copy/video engine load and dedicated/shared memory for **any** vendor (Windows GPU performance counters) |
+| **Overview** | GPU card with architecture, board partner, driver and badges (DirectX 12 Ultimate, shader model, raytracing, Resizable BAR), stat tiles (VRAM, shaders, clock, bus) and live bars (temperature, load, power, VRAM), then: name, vendor, device/subsystem IDs, memory, driver version and date (plus the NVIDIA marketing version), PCIe link (current and maximum), DirectX support, shader model, DXR/mesh/VRS/sampler feedback/work graphs/LinAlg tiers, Resizable BAR, hardware-accelerated GPU scheduling. NVIDIA: BIOS, CUDA compute capability, cores, bus width, clocks, power limits (NVML) |
+| **Sensors** | Live tiles with bars and min/max: GPU/memory/video clock, temperature, fan, board power, GPU/memory controller/encoder/decoder load, VRAM, PCIe link, P-state (NVIDIA via NVML), plus 3D/compute/copy/video engine load and dedicated/shared memory for **any** vendor (Windows GPU performance counters) |
 | **DirectX 12** | Every `D3D12_OPTIONS` through `OPTIONS22` and the 1.62x features: architecture, raytracing, SER, mesh shaders, VRS, work graphs, execute indirect, shader ops and wave sizes, Wave MMA, 64-bit atomics, resource binding/heaps, descriptor heap limits, rasterization, enhanced barriers, fence barriers, async command lists, shader cache, partial graphics programs, dump files, DebugBreak |
 | **Shader Model** | Highest shader model, every version from 6.0 to 6.10 with its headline features, and the Shader Model 6.10 feature set |
 | **Video** | Every hardware decode profile the driver reports (H.264, HEVC 8/10/12-bit, 4:2:2, 4:4:4, VP9, AV1, ...) with its maximum resolution, and H.264/HEVC/AV1 hardware encode |
 | **DirectX 11** | Feature level, threading, 11.1-11.4 options |
 | **Displays** | Each monitor: name, connection (HDMI/DisplayPort), resolution, refresh rate, bit depth, HDR state, luminance; variable refresh (tearing) support |
+| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s). About 10 seconds; each GPU submission is sized to stay far below the Windows GPU timeout |
 
 Values are coloured: green = supported, red = not supported, grey = not reported by the driver.
-Select rows and press **Ctrl+C** to copy them. **Save Report** writes everything to a text file.
+**Ctrl+C** copies the current tab as text, **Ctrl+Tab** switches tabs, **F5** refreshes, and
+**Save Report** writes everything (with benchmark results, if run) to a text file.
+
+Windows has no live counter for Tensor-core activity, so ShaderScope shows Tensor use through
+the FP16 vs FP32 matrix-multiply speed-up in the Benchmark tab.
 
 ## Usage
 
 Download `ShaderScope-win64.zip` from the latest **Actions** run (Artifacts) or **Releases**,
-extract it, keep the `D3D12` folder next to `ShaderScope.exe`, and run it. No install needed.
+extract it, keep the `D3D12` folder and `DirectML.dll` next to `ShaderScope.exe`, and run it.
+No install needed.
 
 Command line:
 
 | Option | Meaning |
 |---|---|
 | `--report <file>` | Write a text report of every GPU and exit |
+| `--benchmark <file>` | Run the benchmarks on every GPU, write the results and exit |
 | `--capture <folder>` | Save a PNG of every tab and exit |
+| `--with-benchmark` | With `--capture`: run the benchmark first |
 | `--gpu <n>` | Start on adapter *n* (0 = first) |
 | `--include-software` | Also list the WARP software adapter |
 
@@ -48,8 +57,8 @@ Command line:
 
 ## Building
 
-CMake 3.24+ and Visual Studio 2022 or newer (or MinGW-w64). The Agility SDK NuGet package is
-downloaded and hash-checked automatically.
+CMake 3.24+ and Visual Studio 2022 or newer (or MinGW-w64). The Agility SDK 1.621 and
+DirectML 1.15.4 NuGet packages are downloaded and hash-checked automatically.
 
 ```
 cmake -S . -B build -A x64
@@ -60,8 +69,8 @@ cmake --install build --config Release --prefix dist/ShaderScope
 The code is ISO C++20 (`CMAKE_CXX_EXTENSIONS OFF`) and builds warning-free with
 `/permissive- /W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (MinGW).
 
-CI runs on every push: unit tests (Linux), an MSVC build with a full text-report check and a
-screenshot of every tab on the Windows runner, and a strict MinGW build.
+CI runs on every push: unit tests (Linux), an MSVC build with a full text-report check, a
+benchmark run and a screenshot of every tab on the Windows runner, and a strict MinGW build.
 
 ## License
 
