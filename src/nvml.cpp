@@ -46,6 +46,7 @@ using FnUtil = nvmlReturn (*)(nvmlDevice, NvmlUtilization*);
 using FnMem = nvmlReturn (*)(nvmlDevice, NvmlMemory*);
 using FnPstate = nvmlReturn (*)(nvmlDevice, int*);
 using FnCodec = nvmlReturn (*)(nvmlDevice, unsigned*, unsigned*);
+using FnArch = nvmlReturn (*)(nvmlDevice, unsigned*);
 
 struct Api {
     FnVoid init = nullptr;
@@ -75,7 +76,24 @@ struct Api {
     FnPstate pstate = nullptr;
     FnCodec encoder = nullptr;
     FnCodec decoder = nullptr;
+    FnArch arch = nullptr;
 };
+
+// nvmlDeviceArchitecture_t values from nvml.h.
+const char* ArchName(unsigned a) {
+    switch (a) {
+    case 2: return "Kepler";
+    case 3: return "Maxwell";
+    case 4: return "Pascal";
+    case 5: return "Volta";
+    case 6: return "Turing";
+    case 7: return "Ampere";
+    case 8: return "Ada Lovelace";
+    case 9: return "Hopper";
+    case 10: return "Blackwell";
+    default: return "";
+    }
+}
 
 Api g_api;
 
@@ -135,6 +153,7 @@ Nvml::Nvml() {
     Load(m, g_api.pstate, "nvmlDeviceGetPerformanceState");
     Load(m, g_api.encoder, "nvmlDeviceGetEncoderUtilization");
     Load(m, g_api.decoder, "nvmlDeviceGetDecoderUtilization");
+    Load(m, g_api.arch, "nvmlDeviceGetArchitecture");
     ready_ = g_api.init != nullptr && g_api.count != nullptr && g_api.handle != nullptr &&
              g_api.pci != nullptr && g_api.init() == kOk;
 }
@@ -188,6 +207,10 @@ bool Nvml::ReadStatic(const AdapterInfo& a, NvmlStatic& out) {
     }
     if (g_api.cc != nullptr) {
         g_api.cc(dev, &out.ccMajor, &out.ccMinor);
+    }
+    unsigned arch = 0;
+    if (g_api.arch != nullptr && g_api.arch(dev, &arch) == kOk) {
+        out.architecture = ArchName(arch);
     }
     if (g_api.cores != nullptr) {
         g_api.cores(dev, &out.cores);

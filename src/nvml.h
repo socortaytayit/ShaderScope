@@ -11,6 +11,7 @@ struct AdapterInfo;
 
 struct NvmlStatic {
     std::string vbios;
+    std::string architecture; // "Turing", "Ampere", ...
     int ccMajor = 0;
     int ccMinor = 0;
     unsigned cores = 0;

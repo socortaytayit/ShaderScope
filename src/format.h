@@ -54,6 +54,8 @@ std::string DriverVersionString(std::uint64_t umd);
 std::string NvidiaVersionFromUmd(std::uint64_t umd);
 
 std::string VendorName(unsigned vendorId);
+// Board partner from the PCI subsystem vendor ID (low 16 bits of DXGI SubSysId).
+std::string SubvendorName(unsigned subvendorId);
 
 // PCIe DEVPKEY link speed (1 = Gen1 ... 6 = Gen6) -> "PCIe 4.0 (16 GT/s)".
 std::string PcieGenName(unsigned speed);

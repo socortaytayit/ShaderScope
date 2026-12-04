@@ -65,4 +65,5 @@ screenshot of every tab on the Windows runner, and a strict MinGW build.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). ShaderScope is not affiliated with TechPowerUp or GPU-Z.
+MIT. Copyright (c) 2026 Socor Taytay IT (Prince Harold Llego). See [LICENSE](LICENSE).
+ShaderScope is not affiliated with TechPowerUp or GPU-Z.

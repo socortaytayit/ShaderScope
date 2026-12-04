@@ -87,6 +87,9 @@ int main() {
     Expect(VendorName(0x8086), "Intel", "vendor Intel");
     Expect(VendorName(0x1414), "Microsoft", "vendor Microsoft");
     Expect(VendorName(0x1234), "Unknown (0x1234)", "vendor unknown");
+    Expect(SubvendorName(0x19DA), "Zotac", "subvendor Zotac");
+    Expect(SubvendorName(0x1043), "ASUS", "subvendor ASUS");
+    Expect(SubvendorName(0xABCD), "", "subvendor unknown");
     Expect(PcieGenName(3), "PCIe 3.0 (8 GT/s)", "PCIe gen3");
     Expect(PcieGenName(4), "PCIe 4.0 (16 GT/s)", "PCIe gen4");
     Expect(PcieGenName(9), "PCIe (speed code 9)", "PCIe unknown");

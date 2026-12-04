@@ -128,6 +128,32 @@ std::string VendorName(unsigned vendorId) {
     }
 }
 
+std::string SubvendorName(unsigned id) {
+    switch (id) {
+    case 0x1043: return "ASUS";
+    case 0x1462: return "MSI";
+    case 0x1458: return "Gigabyte";
+    case 0x19DA: return "Zotac";
+    case 0x3842: return "EVGA";
+    case 0x1569: return "Palit";
+    case 0x10B0: return "Gainward";
+    case 0x196E: return "PNY";
+    case 0x1B4C: return "Galax / KFA2";
+    case 0x7377: return "Colorful";
+    case 0x1DA2: return "Sapphire";
+    case 0x148C: return "PowerColor";
+    case 0x1682: return "XFX";
+    case 0x1849: return "ASRock";
+    case 0x1028: return "Dell";
+    case 0x103C: return "HP";
+    case 0x17AA: return "Lenovo";
+    case 0x10DE: return "NVIDIA";
+    case 0x1002: return "AMD";
+    case 0x8086: return "Intel";
+    default: return {};
+    }
+}
+
 std::string PcieGenName(unsigned speed) {
     static constexpr std::array<const char*, 7> kNames = {
         "Unknown", "PCIe 1.1 (2.5 GT/s)", "PCIe 2.0 (5 GT/s)", "PCIe 3.0 (8 GT/s)",

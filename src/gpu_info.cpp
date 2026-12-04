@@ -315,6 +315,9 @@ Page GraphicsCardPage(const AdapterInfo& a, ID3D12Device* dev, const DeviceCaps&
     Add(general, "Device ID", Hex4(a.vendorId) + " " + Hex4(a.deviceId));
     Add(general, "Subsystem ID",
         Hex4(a.subSysId & 0xFFFF) + " " + Hex4((a.subSysId >> 16) & 0xFFFF));
+    if (const std::string partner = SubvendorName(a.subSysId & 0xFFFF); !partner.empty()) {
+        Add(general, "Board partner", partner);
+    }
     Add(general, "Revision", Hex4(a.revision).substr(2));
     Add(general, "Adapter type", a.software ? "Software (WARP)" : "Hardware");
     Add(general, "Adapter LUID", LuidString(a.luid));
@@ -388,6 +391,9 @@ Page GraphicsCardPage(const AdapterInfo& a, ID3D12Device* dev, const DeviceCaps&
         NvmlStatic nv;
         if (Nvml::Instance().ReadStatic(a, nv)) {
             Section n{"NVIDIA (NVML)", {}};
+            if (!nv.architecture.empty()) {
+                Add(n, "Architecture", nv.architecture);
+            }
             if (!nv.vbios.empty()) {
                 Add(n, "BIOS version", nv.vbios);
             }
