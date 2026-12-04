@@ -14,7 +14,14 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include "dml_sal.h"
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4003) // C4003 comes from DirectML.h's own SAL macros, not this code
+#endif
 #include <DirectML.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 #include <algorithm>
 #include <chrono>
