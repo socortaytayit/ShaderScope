@@ -251,14 +251,25 @@ Mat4 Perspective(float fovY, float aspect, float zn, float zf) {
 // ---------------------------------------------------------------------------------------
 // Neural art: the network on Direct3D 12 + DirectML
 // ---------------------------------------------------------------------------------------
+// Owns a loaded DLL. Declared as the first member of its owner, so it is destroyed last:
+// the DLL stays loaded until every object it created has been released.
+struct Module {
+    HMODULE handle = nullptr;
+    Module() = default;
+    Module(const Module&) = delete;
+    Module& operator=(const Module&) = delete;
+    ~Module() {
+        if (handle != nullptr) {
+            FreeLibrary(handle);
+        }
+    }
+};
+
 class NeuralNet {
 public:
     ~NeuralNet() {
         if (event_ != nullptr) {
             CloseHandle(event_);
-        }
-        if (dmlModule_ != nullptr) {
-            FreeLibrary(dmlModule_);
         }
     }
 
@@ -267,13 +278,13 @@ public:
         h_ = h;
         m_ = w * h;
         const std::wstring path = ExeDir() + L"DirectML.dll";
-        dmlModule_ = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        dml_dll_.handle = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         version_ = "1.15.4";
-        if (dmlModule_ == nullptr) {
-            dmlModule_ = LoadLibraryExW(L"DirectML.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (dml_dll_.handle == nullptr) {
+            dml_dll_.handle = LoadLibraryExW(L"DirectML.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             version_ = "Windows built-in";
         }
-        const auto create = LoadProc<DMLCreateDeviceFn>(dmlModule_, "DMLCreateDevice");
+        const auto create = LoadProc<DMLCreateDeviceFn>(dml_dll_.handle, "DMLCreateDevice");
         if (create == nullptr) {
             why = "DirectML.dll not found";
             return false;
@@ -640,8 +651,8 @@ private:
         return true;
     }
 
+    Module dml_dll_; // first member: destroyed last
     unsigned w_ = 0, h_ = 0, m_ = 0;
-    HMODULE dmlModule_ = nullptr;
     std::string version_;
     HANDLE event_ = nullptr;
     UINT64 fenceValue_ = 0;
@@ -674,20 +685,14 @@ struct Pill {
 
 class Viewer {
 public:
-    ~Viewer() {
-        if (compiler_ != nullptr) {
-            FreeLibrary(compiler_);
-        }
-    }
-
     bool Init(const AdapterInfo& adapter, HWND wnd, UINT w, UINT h, std::string& why) {
         adapter_ = adapter;
         wnd_ = wnd;
         w_ = std::max(w, 64u);
         h_ = std::max(h, 64u);
-        software_ = adapter.software;
-        compiler_ = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        compile_ = LoadProc<D3DCompileFn>(compiler_, "D3DCompile");
+        software_ = adapter.software || adapter.vendorId == 0x1414; // WARP / Microsoft Basic Render Driver
+        compiler_.handle = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        compile_ = LoadProc<D3DCompileFn>(compiler_.handle, "D3DCompile");
         const D3D_FEATURE_LEVEL fl[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         if (compile_ == nullptr ||
             FAILED(D3D11CreateDevice(adapter.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -1112,7 +1117,7 @@ private:
             cur_ = 1 - cur_;
             simTime_ += scenes::kGalaxyStep;
         }
-        EndTimer(static_cast<double>(bodies_) * bodies_ * steps);
+        EndTimer(static_cast<double>(bodies_) * bodies_ * steps, steps);
     }
 
     void Viewport() {
@@ -1265,6 +1270,7 @@ private:
     struct Timer {
         ComPtr<ID3D11Query> disjoint, t0, t1;
         double interactions = 0;
+        int steps = 1;
         bool pending = false;
     };
 
@@ -1288,7 +1294,7 @@ private:
         }
     }
 
-    void EndTimer(double interactions) {
+    void EndTimer(double interactions, int steps) {
         if (!timing_) {
             return;
         }
@@ -1297,6 +1303,7 @@ private:
         ctx_->End(t.t1.Get());
         ctx_->End(t.disjoint.Get());
         t.interactions = interactions;
+        t.steps = std::max(steps, 1);
         t.pending = true;
         timerSlot_ = (timerSlot_ + 1) % static_cast<int>(std::size(timers_));
         if (sync_) {
@@ -1327,7 +1334,8 @@ private:
             t.pending = false;
             if (!dj.Disjoint && dj.Frequency != 0 && b > a) {
                 const double s = static_cast<double>(b - a) / static_cast<double>(dj.Frequency);
-                computeMs_ = computeMs_ <= 0 ? s * 1000 : computeMs_ * 0.9 + s * 100;
+                const double perStep = s * 1000 / t.steps;
+                computeMs_ = computeMs_ <= 0 ? perStep : computeMs_ * 0.9 + perStep * 0.1;
                 const double rate = t.interactions / s;
                 work_ = work_ <= 0 ? rate : work_ * 0.9 + rate * 0.1;
             }
@@ -1392,10 +1400,11 @@ private:
 
         std::vector<std::pair<std::string, D2D1_COLOR_F>> lines;
         char buf[160];
+        const char* per = galaxy ? "step" : "frame";
         if (fps_ > 0) {
-            std::snprintf(buf, sizeof buf, "%.0f FPS   \xC2\xB7   GPU %.2f ms per frame", fps_, computeMs_);
+            std::snprintf(buf, sizeof buf, "%.0f FPS   \xC2\xB7   GPU %.2f ms per %s", fps_, computeMs_, per);
         } else {
-            std::snprintf(buf, sizeof buf, "GPU %.2f ms per frame", computeMs_);
+            std::snprintf(buf, sizeof buf, "GPU %.2f ms per %s", computeMs_, per);
         }
         std::string perf = buf;
         std::string work, what;
@@ -1496,11 +1505,11 @@ private:
         value = buf;
     }
 
+    Module compiler_; // first member: destroyed last
     AdapterInfo adapter_;
     HWND wnd_ = nullptr;
     UINT w_ = 0, h_ = 0;
     bool software_ = false;
-    HMODULE compiler_ = nullptr;
     D3DCompileFn compile_ = nullptr;
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
