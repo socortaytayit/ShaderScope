@@ -417,7 +417,7 @@ void main(uint3 tid : SV_GroupThreadID, uint3 did : SV_DispatchThreadID) {
     for (uint t = 0; t < n; t += 256) {
         tile[tid.x] = pos[t + tid.x];
         GroupMemoryBarrierWithGroupSync();
-        [unroll(8)] for (uint j = 0; j < 256; ++j) {
+        for (uint j = 0; j < 256; ++j) {
             float3 r = tile[j].xyz - p.xyz;
             float inv = rsqrt(dot(r, r) + eps2);
             a += r * (tile[j].w * inv * inv * inv);
