@@ -152,8 +152,8 @@ int main() {
         Expect(ToHalf(0.0f) == 0 && ToHalf(5.96046448e-8f) == 0x0001, "half zero / smallest subnormal");
         Expect(FromHalf(0x3555) > 0.333f && FromHalf(0x3555) < 0.3334f, "half 1/3");
         bool roundTrip = true;
-        for (unsigned h = 0; h < 0x7C00; ++h) {
-            roundTrip = roundTrip && ToHalf(FromHalf(static_cast<std::uint16_t>(h))) == h;
+        for (unsigned bits = 0; bits < 0x7C00; ++bits) {
+            roundTrip = roundTrip && ToHalf(FromHalf(static_cast<std::uint16_t>(bits))) == bits;
         }
         Expect(roundTrip, "half round-trip of every finite value");
 
