@@ -631,12 +631,30 @@ bool BandwidthBench(Gpu11& g, double& bytesPerSecond, std::string& detail) {
     return true;
 }
 
-bool NBodyBench(Gpu11& g, double& flops, double& interactions, std::string& detail) {
+// CPU reference for one body (same formula as the shader).
+void NBodyReference(const std::vector<float>& pos, UINT n, UINT body, float eps2, double out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    const float* p = &pos[static_cast<std::size_t>(body) * 4];
+    for (UINT j = 0; j < n; ++j) {
+        const float* q = &pos[static_cast<std::size_t>(j) * 4];
+        const double rx = q[0] - p[0], ry = q[1] - p[1], rz = q[2] - p[2];
+        const double inv = 1.0 / std::sqrt(rx * rx + ry * ry + rz * rz + eps2);
+        const double s = q[3] * inv * inv * inv;
+        out[0] += rx * s;
+        out[1] += ry * s;
+        out[2] += rz * s;
+    }
+}
+
+bool NBodyBench(Gpu11& g, double& flops, double& interactions, std::string& detail, bool& valid) {
     ComPtr<ID3D11ComputeShader> cs = g.Shader(kNBodyShader);
     if (!cs) {
         return false;
     }
-    const auto run = [&](UINT n, UINT steps) {
+    valid = true;
+    // validate: read the result back and compare 8 bodies with the CPU reference, so a
+    // driver that skips work cannot produce a fake score.
+    const auto run = [&](UINT n, UINT steps, bool validate) {
         std::vector<float> init(static_cast<std::size_t>(n) * 4);
         UINT seed = 12345;
         for (float& v : init) {
@@ -663,14 +681,41 @@ bool NBodyBench(Gpu11& g, double& flops, double& interactions, std::string& deta
         g.ctx->CSSetShaderResources(0, 1, srvs);
         g.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
         g.ctx->CSSetConstantBuffers(0, 1, cbs);
-        return g.Time([&] {
+        const double t = g.Time([&] {
             for (UINT s = 0; s < steps; ++s) {
                 g.ctx->Dispatch(n / 256, 1, 1);
             }
         });
+        if (validate && t > 0) {
+            D3D11_BUFFER_DESC sd{};
+            sd.ByteWidth = 16 * 8;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Buffer> staging;
+            D3D11_BOX box{0, 0, 0, 16 * 8, 1, 1};
+            D3D11_MAPPED_SUBRESOURCE m{};
+            valid = SUCCEEDED(g.dev->CreateBuffer(&sd, nullptr, staging.Put()));
+            if (valid) {
+                g.ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, acc.Get(), 0, &box);
+                valid = SUCCEEDED(g.ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m));
+            }
+            if (valid) {
+                const auto* gpu = static_cast<const float*>(m.pData);
+                for (UINT b = 0; b < 8 && valid; ++b) {
+                    double ref[3];
+                    NBodyReference(init, n, b, 0.01f, ref);
+                    for (int k = 0; k < 3; ++k) {
+                        const double err = std::fabs(gpu[b * 4 + k] - ref[k]);
+                        valid = valid && err <= 1e-2 * (std::fabs(ref[k]) + 1.0);
+                    }
+                }
+                g.ctx->Unmap(staging.Get(), 0);
+            }
+        }
+        return t;
     };
-    run(4096, 1);
-    const double t4k = run(4096, 1);
+    run(4096, 1, false);
+    const double t4k = run(4096, 1, false);
     if (t4k <= 0) {
         return false;
     }
@@ -684,7 +729,7 @@ bool NBodyBench(Gpu11& g, double& flops, double& interactions, std::string& deta
     }
     const double oneStep = t4k * (static_cast<double>(n) / 4096.0) * (static_cast<double>(n) / 4096.0);
     const UINT steps = static_cast<UINT>(std::clamp(kMaxSubmission / std::max(oneStep, 1e-6), 1.0, 50.0));
-    const double t = run(n, steps);
+    const double t = run(n, steps, true);
     if (t <= 0) {
         return false;
     }
@@ -793,9 +838,15 @@ std::vector<BenchResult> RunBenchmarks(IDXGIAdapter1* adapter, const BenchProgre
         return out;
     }
     double inter = 0;
-    if (ok11 && NBodyBench(g11, flops, inter, detail)) {
-        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", flops, true};
-        FormatFlops(flops, r.value, r.unit);
+    double nbodyFlops = 0;
+    bool valid = true;
+    const bool ran = ok11 && NBodyBench(g11, nbodyFlops, inter, detail, valid);
+    if (ran && !valid) {
+        out.push_back(Failed("nbody", "Physics simulation (N-body gravity)",
+                             "Result check failed: the driver returned wrong forces"));
+    } else if (ran) {
+        BenchResult r{"nbody", "Physics simulation (N-body gravity)", "", "", "", nbodyFlops, true};
+        FormatFlops(nbodyFlops, r.value, r.unit);
         char buf[64];
         std::snprintf(buf, sizeof buf, "%.1f billion interactions/s, ", inter / 1e9);
         r.detail = buf + detail;
