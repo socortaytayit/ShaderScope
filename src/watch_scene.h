@@ -140,5 +140,7 @@ Mat4 LookAtRH(const float eye[3], const float at[3], const float up[3]);
 Mat4 PerspectiveRH(float fovY, float aspect, float zn, float zf);
 
 std::string Thousands(std::uint64_t v);
+// "1.85 TFLOPS" or "350 GFLOPS" (or MFLOPS) from FLOP/s.
+std::string FlopsText(double flopsPerSecond);
 
 } // namespace ss::watch

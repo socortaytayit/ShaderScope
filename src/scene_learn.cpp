@@ -370,8 +370,9 @@ public:
         h.title = "AI learns to draw";
         h.subtitle = "A neural network trained live \xC2\xB7 FP32 compute shaders";
         char buf[220];
-        std::snprintf(buf, sizeof buf, "Step %s   \xC2\xB7   %d per frame   \xC2\xB7   %s pixels per step   \xC2\xB7   PSNR %.1f dB   \xC2\xB7   %.2f TFLOPS",
-                      Thousands(step_).c_str(), stepsPerFrame_, Thousands(batch_).c_str(), psnr_, timer_.Rate() / 1e12);
+        std::snprintf(buf, sizeof buf, "Step %s   \xC2\xB7   %d per frame   \xC2\xB7   %s pixels per step   \xC2\xB7   PSNR %.1f dB   \xC2\xB7   %s",
+                      Thousands(step_).c_str(), stepsPerFrame_, Thousands(batch_).c_str(), psnr_,
+                      FlopsText(timer_.Rate()).c_str());
         h.work = buf;
         std::snprintf(buf, sizeof buf, "Network 42 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 3 (ReLU), Adam   \xC2\xB7   picture %d of %d, next at step %s",
                       picture_ + 1, kPictures, Thousands(kStepsPerPicture).c_str());

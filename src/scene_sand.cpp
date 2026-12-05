@@ -80,7 +80,6 @@ void brush(uint3 id : SV_DispatchThreadID) {
 const char* kSandDraw = R"(
 cbuffer C : register(b0) { uint W; uint H; uint2 pad; };
 StructuredBuffer<uint> cells : register(t0);
-struct F { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float3 Hue(float h) {
     float3 k = saturate(abs(frac(h + float3(0, 2.0 / 3.0, 1.0 / 3.0)) * 6 - 3) - 1);
     return lerp(float3(1, 1, 1), k, 0.62);
@@ -117,9 +116,8 @@ public:
         h_ = gpu.software ? 180 : 540;
         step_ = MakeCs(gpu, kSandShader, "step", why);
         brush_ = MakeCs(gpu, kSandShader, "brush", why);
-        std::string vsSrc = kFullscreenVS;
-        vs_ = MakeVs(gpu, vsSrc.c_str(), "vsfull", why);
-        const std::string ps = std::string(kFullscreenVS) + kSandDraw;
+        const std::string ps = std::string(kFullscreenVS) + kSandDraw; // struct F comes from kFullscreenVS
+        vs_ = MakeVs(gpu, kFullscreenVS, "vsfull", why);
         ps_ = MakePs(gpu, ps.c_str(), "main", why);
         cb_ = MakeConstants(gpu.dev, sizeof(Constants));
         drawCb_ = MakeConstants(gpu.dev, 16);

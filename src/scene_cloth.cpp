@@ -61,7 +61,11 @@ float2 ToScreen(float3 p, out float depth) {
         float gust = 0.6 + 0.4 * sin(time * 1.7 + x * 0.21) * sin(time * 0.9 + y * 0.17);
         float3 w = wind.xyz * gust;
         float3 rel = w - v.xyz;
-        float3 a = float3(0, -9.8, 0) + wind.w * dot(rel, n) * n + 0.04 * rel;
+        // Quadratic air drag, stronger across the cloth than along it (light fabric: large
+        // area for its mass), so the flag streams out and flutters.
+        float rn = dot(rel, n);
+        float3 across = rn * n, along = rel - across;
+        float3 a = float3(0, -9.8, 0) + wind.w * (abs(rn) * across + 0.15 * length(along) * along);
         v.xyz += a * dt;
     }
     if (mouseMode != 0) {
@@ -463,17 +467,17 @@ private:
         const float up[3] = {0, 1, 0};
         const float aspect = frameH_ > 0 ? static_cast<float>(frameW_) / static_cast<float>(frameH_) : 16.0f / 9.0f;
         const Mat4 vp = Multiply(PerspectiveRH(0.85f, aspect, 0.05f, 100.0f), LookAtRH(eye, target, up));
-        static const float kWind[3] = {0.0f, 6.0f, 13.0f};
+        static const float kWind[3] = {0.0f, 9.0f, 17.0f};
         const float wz = static_cast<float>(1.5 * std::sin(time_ * 0.37));
         // The sphere swings through the flag every few seconds.
-        const double phase = std::sin(time_ * 0.55);
+        const double phase = std::sin(time_ * 0.35);
         Constants k{vp,
                     nx_,
                     ny_,
                     spacing_,
                     dt,
-                    {kWind[windLevel_], 0.0f, wz, 0.9f},
-                    {1.6f, 1.25f, static_cast<float>(2.2 * phase), 0.42f},
+                    {kWind[windLevel_], 0.0f, wz, 0.6f},
+                    {1.9f, 1.05f, static_cast<float>(2.4 * phase), 0.34f},
                     {mouse_[0], mouse_[1]},
                     18.0f * (frameH_ > 0 ? static_cast<float>(frameH_) / 720.0f : 1.0f),
                     mouseMode_,

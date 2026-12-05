@@ -270,7 +270,12 @@ public:
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE; // particle quads face either way
+        rd.DepthClipEnable = TRUE;
         if (!vs_ || !splat_ || !fullVs_ || !shade_ || !cb_ || !drawCb_ ||
+            FAILED(gpu.dev->CreateRasterizerState(&rd, raster_.Put())) ||
             FAILED(gpu.dev->CreateBlendState(&bd, additive_.Put())) ||
             FAILED(gpu.dev->CreateSamplerState(&sd, sampler_.Put()))) {
             if (why.empty()) {
@@ -342,6 +347,7 @@ public:
         gpu_.ctx->OMSetRenderTargets(1, hdr, nullptr);
         gpu_.ctx->OMSetBlendState(additive_.Get(), nullptr, 0xFFFFFFFF);
         SetViewport(gpu_.ctx, 0, 0, static_cast<float>(f.width), static_cast<float>(f.height));
+        gpu_.ctx->RSSetState(raster_.Get());
         gpu_.ctx->IASetInputLayout(nullptr);
         gpu_.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         gpu_.ctx->VSSetShader(vs_.Get(), nullptr, 0);
@@ -465,6 +471,7 @@ private:
     ComPtr<ID3D11PixelShader> splat_, shade_;
     ComPtr<ID3D11Buffer> cb_, drawCb_;
     ComPtr<ID3D11BlendState> additive_;
+    ComPtr<ID3D11RasterizerState> raster_;
     ComPtr<ID3D11SamplerState> sampler_;
     GpuBuffer pos_, vel_, pred_, dens_, rank_, sorted_, count_, start_;
     GpuTimer timer_;

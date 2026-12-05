@@ -102,8 +102,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 g : SV_
                 albedo = lerp(float3(0.82, 0.82, 0.80), float3(0.16, 0.17, 0.20), c);
                 mat = 0;
             } else {
+                // The mesh only approximates the sphere: move the hit onto the exact surface so
+                // bounced rays cannot hit their own sphere again.
                 Sphere s = spheres[inst - 1];
+                float3 oc = o - s.c;
+                float bq = dot(oc, d), cq = dot(oc, oc) - s.r * s.r, disc = bq * bq - cq;
+                if (disc > 0) {
+                    float sq = sqrt(disc), t0 = -bq - sq, t1 = -bq + sq;
+                    float te = abs(t0 - t) < abs(t1 - t) ? t0 : t1;
+                    if (te > 0) p = o + d * te;
+                }
                 n = normalize(p - s.c);
+                p = s.c + n * s.r;
                 albedo = s.col;
                 mat = s.mat;
             }
@@ -135,7 +145,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 g : SV_
                     col += through * fres * Sky(reflect(d, nn));
                     through *= (1 - fres) * float3(0.96, 0.99, 1.0);
                     d = r;
-                    o = p - nn * 2e-3;
+                    o = p - nn * 6e-3;   // below the mesh facets, which sit just inside the sphere
                 }
             }
             if (max(through.x, max(through.y, through.z)) < 0.02) break;
@@ -273,8 +283,7 @@ public:
         std::snprintf(buf, sizeof buf, "%u\xC3\x97%u   \xC2\xB7   up to %u bounces   \xC2\xB7   %.0f M rays/s   \xC2\xB7   %.2f rays per pixel",
                       w_, h_, bounces_, raysPerSecond_ / 1e6, raysPerPixel_);
         h.work = buf;
-        h.detail = "12 spheres (mirror, glass, gold, paint) + floor   \xC2\xB7   acceleration structure rebuilt every frame"
-                   "   \xC2\xB7   shadows, reflections, refraction";
+        h.detail = "Mirror, glass, gold and paint   \xC2\xB7   scene rebuilt every frame   \xC2\xB7   shadows, reflections, refraction";
         h.gpuMs = gpuMs_;
     }
 

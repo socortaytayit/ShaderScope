@@ -2,6 +2,7 @@
 #include "watch_scene.h"
 
 #include <cmath>
+#include <cstdio>
 #include <thread>
 
 #include "format.h"
@@ -204,5 +205,17 @@ Mat4 PerspectiveRH(float fovY, float aspect, float zn, float zf) {
 }
 
 std::string Thousands(std::uint64_t v) { return WithThousands(v); }
+
+std::string FlopsText(double f) {
+    char buf[32];
+    if (f >= 1e12) {
+        std::snprintf(buf, sizeof buf, "%.2f TFLOPS", f / 1e12);
+    } else if (f >= 1e9) {
+        std::snprintf(buf, sizeof buf, "%.0f GFLOPS", f / 1e9);
+    } else {
+        std::snprintf(buf, sizeof buf, "%.0f MFLOPS", f / 1e6);
+    }
+    return buf;
+}
 
 } // namespace ss::watch
