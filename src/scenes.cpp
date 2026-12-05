@@ -458,7 +458,7 @@ const RtPlace& RtPlaceAt(int place) {
          {0.5050763f, 0.8081220f, 0.3030458f}},
         {"Hall of mirrors", "four mirror walls: rays bounce back and forth up to 12 times", 12, {0, 1.6f, 0}, 4.4f, 0.12f,
          {0.3015113f, 0.9045340f, 0.3015113f}},
-        {"City", "about a thousand buildings with glass towers and mirrored windows, low sun", 4, {0, 0, 0}, 34.0f, 0.55f,
+        {"City", "about 800 buildings with glass towers and mirrored windows, low sun", 4, {0, 0, 0}, 34.0f, 0.55f,
          {0.6859943f, 0.3429972f, 0.6416330f}},
         {"Crystal garden", "four hundred glass, gold and mirror spheres on a glossy floor", 8, {0, 0.5f, 0}, 10.0f, 0.38f,
          {0.4082483f, 0.8164966f, 0.4082483f}},
