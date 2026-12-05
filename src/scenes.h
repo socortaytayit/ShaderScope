@@ -73,6 +73,21 @@ struct Palette {
 int PaletteCount();
 const Palette& PaletteAt(int index);
 
+// ---- INT8 quantisation (INT8 scene) ---------------------------------------------------------
+// A K x N weight matrix (row-major, as in Cppn) quantised symmetrically to signed 8 bits:
+// w ~= q * scale, q in [-127, 127]. Packed for dot4add_i8packed: for each output column n,
+// K/4 words; byte j (lowest first) of word i holds row 4i + j.
+struct Int8Layer {
+    float scale = 0;
+    unsigned k = 0, n = 0;
+    std::vector<std::uint32_t> packed; // n * (k / 4)
+};
+Int8Layer QuantizeInt8(const std::vector<float>& w, unsigned k, unsigned n);
+std::int8_t QuantizeValue(float v, float scale); // round to nearest, clamp to [-127, 127]
+std::uint32_t PackInt8(const std::int8_t q[4]);
+// Reference for the GPU's dot4add_i8packed: acc + sum of the four signed byte products.
+std::int32_t Dot4AddI8(std::uint32_t a, std::uint32_t b, std::int32_t acc);
+
 // ---- IEEE 754 half precision ---------------------------------------------------------
 std::uint16_t ToHalf(float f);
 float FromHalf(std::uint16_t h);
@@ -144,6 +159,29 @@ struct RtSphere {
 };
 // The animated scene at time t (seconds).
 std::vector<RtSphere> RtSpheres(double t);
+// Places for the ray tracing scene. Objects: the floor (kind 0, a plane at y), spheres
+// (kind 1, radius sx) and boxes (kind 2, half extents sx, sy, sz).
+// Materials: 0 paint, 1 mirror, 2 glass, 3 gold, 4 glossy (half mirror, tinted).
+struct RtObject {
+    int kind;
+    float x, y, z;
+    float sx, sy, sz;
+    int material;
+    float r, g, b;
+};
+struct RtPlace {
+    const char* name;
+    const char* about;
+    unsigned bounces;    // default bounce limit
+    float target[3];     // camera looks here
+    float distance;      // camera distance
+    float pitch;         // camera elevation (radians)
+    float sun[3];        // direction to the sun (normalised)
+};
+constexpr unsigned kRtMaxObjects = 2048;
+int RtPlaceCount();
+const RtPlace& RtPlaceAt(int place);
+std::vector<RtObject> RtObjects(int place, double t); // object 0 is always the floor
 // Unit icosphere (radius 1): vertices xyz, triangle indices.
 void Icosphere(int subdivisions, std::vector<float>& vertices, std::vector<std::uint32_t>& indices);
 

@@ -71,6 +71,10 @@ unsigned CoresPerSm(const std::string& architecture);
 // Dense FP16 Tensor FLOP/s (FP16 accumulate): 1024 FLOPs per SM per clock on Turing,
 // Ampere, Ada and Blackwell GeForce GPUs; 0 when the GPU has no Tensor cores.
 double PeakTensorFp16(unsigned cudaCores, const std::string& architecture, double gpuMHz);
+// INT8 on Tensor cores (dense): twice the FP16 rate on Turing and later (OPS).
+double PeakTensorInt8(unsigned cudaCores, const std::string& architecture, double gpuMHz);
+// INT8 dot products in shaders (DP4a): 64 per SM per clock, 8 operations each (OPS).
+double PeakInt8Dp4a(unsigned cudaCores, const std::string& architecture, double gpuMHz);
 // Memory bytes/s. NVML reports GDDR6/6X/7 memory clocks at half the data rate.
 double PeakBandwidth(double memMHz, unsigned busWidthBits);
 

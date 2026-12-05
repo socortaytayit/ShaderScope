@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ShaderScope VERSION 1.4.0 LANGUAGES CXX)
+project(ShaderScope VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,11 +66,13 @@ add_executable(ShaderScope WIN32
     src/scenes.cpp
     src/watch.cpp
     src/watch_scene.cpp
+    src/dxc.cpp
     src/scene_learn.cpp
     src/scene_water.cpp
     src/scene_sand.cpp
     src/scene_raytrace.cpp
     src/scene_cloth.cpp
+    src/scene_int8.cpp
     src/guids.cpp
     res/shaderscope.rc
 )
@@ -78,6 +80,7 @@ add_executable(ShaderScope WIN32
 target_include_directories(ShaderScope BEFORE PRIVATE ${AGILITY_DIR}/include)
 target_include_directories(ShaderScope PRIVATE src ${DIRECTML_DIR}/include)
 target_compile_definitions(ShaderScope PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+                           DML_TARGET_VERSION_USE_LATEST # we ship the redistributable DirectML 1.15.4
                            _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(ShaderScope PRIVATE d3d12 d3d11 dxgi setupapi pdh comctl32 comdlg32 dwmapi
                       version ole32 windowscodecs shell32 gdi32 user32 advapi32 d2d1 dwrite)

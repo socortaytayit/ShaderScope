@@ -33,6 +33,7 @@
 
 #include "comptr.h"
 #include "format.h"
+#include "dxc.h"
 #include "nvml.h"
 
 namespace ss {
@@ -295,27 +296,39 @@ struct DmlLibrary {
     DmlLibrary& operator=(const DmlLibrary&) = delete;
 };
 
+enum class GemmKind { Fp16, Fp32, Int8 };
+
 class GemmSession {
 public:
     GemmSession(Gpu12& g, DmlLibrary& lib) : g_(g), lib_(lib) {}
 
-    bool Init(bool fp16, UINT n) {
+    bool Init(GemmKind kind, UINT n) {
+        const bool fp16 = kind == GemmKind::Fp16;
+        const bool int8 = kind == GemmKind::Int8;
         n_ = n;
         if (lib_.create == nullptr ||
             FAILED(lib_.create(g_.dev.Get(), DML_CREATE_DEVICE_FLAG_NONE, kIID_IDMLDevice, dml_.PutVoid()))) {
             return false;
         }
-        const UINT elem = fp16 ? 2 : 4;
+        const UINT elem = fp16 ? 2 : (int8 ? 1 : 4);
         sizes_[0] = 1;
         sizes_[1] = 1;
         sizes_[2] = n;
         sizes_[3] = n;
-        bt_.DataType = fp16 ? DML_TENSOR_DATA_TYPE_FLOAT16 : DML_TENSOR_DATA_TYPE_FLOAT32;
+        bt_.DataType = fp16 ? DML_TENSOR_DATA_TYPE_FLOAT16
+                            : (int8 ? DML_TENSOR_DATA_TYPE_INT8 : DML_TENSOR_DATA_TYPE_FLOAT32);
         bt_.Flags = DML_TENSOR_FLAG_NONE;
         bt_.DimensionCount = 4;
         bt_.Sizes = sizes_;
         bt_.TotalTensorSizeInBytes = static_cast<UINT64>(n) * n * elem;
+        // INT8 inputs give INT32 results; the other kinds keep their input type.
+        ot_ = bt_;
+        if (int8) {
+            ot_.DataType = DML_TENSOR_DATA_TYPE_INT32;
+            ot_.TotalTensorSizeInBytes = static_cast<UINT64>(n) * n * 4;
+        }
         DML_TENSOR_DESC td{DML_TENSOR_TYPE_BUFFER, &bt_};
+        DML_TENSOR_DESC od32{DML_TENSOR_TYPE_BUFFER, &ot_};
         DML_GEMM_OPERATOR_DESC gemm{};
         gemm.ATensor = &td;
         gemm.BTensor = &td;
@@ -325,7 +338,9 @@ public:
         gemm.TransB = DML_MATRIX_TRANSFORM_NONE;
         gemm.Alpha = 1.0f;
         gemm.Beta = 0.0f;
-        DML_OPERATOR_DESC od{DML_OPERATOR_GEMM, &gemm};
+        DML_MATRIX_MULTIPLY_INTEGER_OPERATOR_DESC imm{&td, nullptr, &td, nullptr, &od32};
+        DML_OPERATOR_DESC od = int8 ? DML_OPERATOR_DESC{DML_OPERATOR_MATRIX_MULTIPLY_INTEGER, &imm}
+                                    : DML_OPERATOR_DESC{DML_OPERATOR_GEMM, &gemm};
         ComPtr<IDMLOperator> op;
         ComPtr<IDMLOperatorInitializer> init;
         const DML_EXECUTION_FLAGS flags =
@@ -350,9 +365,10 @@ public:
         const auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const auto st = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         bytes_ = bt_.TotalTensorSizeInBytes;
+        outBytes_ = ot_.TotalTensorSizeInBytes;
         a_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
         b_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
-        c_ = g_.Buffer(bytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
+        c_ = g_.Buffer(outBytes_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
         tempSize_ = std::max(ip.TemporaryResourceSize, exec_.TemporaryResourceSize);
         if (tempSize_ > 0) {
             temp_ = g_.Buffer(tempSize_, D3D12_HEAP_TYPE_DEFAULT, uav, st);
@@ -404,11 +420,20 @@ public:
         }
         ab_ = DML_BUFFER_BINDING{a_.Get(), 0, bytes_};
         bb_ = DML_BUFFER_BINDING{b_.Get(), 0, bytes_};
-        cb_ = DML_BUFFER_BINDING{c_.Get(), 0, bytes_};
-        DML_BINDING_DESC inputs[3] = {{DML_BINDING_TYPE_BUFFER, &ab_}, {DML_BINDING_TYPE_BUFFER, &bb_},
-                                      {DML_BINDING_TYPE_NONE, nullptr}};
+        cb_ = DML_BUFFER_BINDING{c_.Get(), 0, outBytes_};
         DML_BINDING_DESC output{DML_BINDING_TYPE_BUFFER, &cb_};
-        table_->BindInputs(3, inputs);
+        if (int8) {
+            // A, A zero point (none), B, B zero point (none).
+            DML_BINDING_DESC inputs[4] = {{DML_BINDING_TYPE_BUFFER, &ab_},
+                                          {DML_BINDING_TYPE_NONE, nullptr},
+                                          {DML_BINDING_TYPE_BUFFER, &bb_},
+                                          {DML_BINDING_TYPE_NONE, nullptr}};
+            table_->BindInputs(4, inputs);
+        } else {
+            DML_BINDING_DESC inputs[3] = {{DML_BINDING_TYPE_BUFFER, &ab_}, {DML_BINDING_TYPE_BUFFER, &bb_},
+                                          {DML_BINDING_TYPE_NONE, nullptr}};
+            table_->BindInputs(3, inputs);
+        }
         table_->BindOutputs(1, &output);
         if (exec_.TemporaryResourceSize > 0) {
             table_->BindTemporaryResource(&tempD);
@@ -448,11 +473,12 @@ private:
     DmlLibrary& lib_;
     UINT n_ = 0;
     UINT sizes_[4] = {};
-    DML_BUFFER_TENSOR_DESC bt_{};
+    DML_BUFFER_TENSOR_DESC bt_{}, ot_{};
     DML_BINDING_PROPERTIES exec_{};
     DML_BINDING_TABLE_DESC tdesc_{};
     DML_BUFFER_BINDING ab_{}, bb_{}, cb_{}, tempB_{}, persistB_{};
     UINT64 bytes_ = 0;
+    UINT64 outBytes_ = 0;
     UINT64 tempSize_ = 0;
     ComPtr<IDMLDevice> dml_;
     ComPtr<IDMLCompiledOperator> compiled_;
@@ -463,11 +489,12 @@ private:
 };
 
 // Largest matrix size whose single GEMM fits a submission comfortably, then sustained runs.
-bool GemmBench(Gpu12& g, DmlLibrary& lib, bool fp16, const std::atomic<bool>& cancel, Sustained& out, UINT& nOut) {
+bool GemmBench(Gpu12& g, DmlLibrary& lib, GemmKind kind, const std::atomic<bool>& cancel, Sustained& out,
+               UINT& nOut) {
     double t512 = -1;
     {
         GemmSession probe(g, lib);
-        if (!probe.Init(fp16, 512)) {
+        if (!probe.Init(kind, 512)) {
             return false;
         }
         t512 = probe.Time(4) / 4.0;
@@ -483,7 +510,7 @@ bool GemmBench(Gpu12& g, DmlLibrary& lib, bool fp16, const std::atomic<bool>& ca
         }
     }
     GemmSession s(g, lib);
-    if (!s.Init(fp16, n)) {
+    if (!s.Init(kind, n)) {
         return false;
     }
     const double one = s.Time(1);
@@ -494,6 +521,135 @@ bool GemmBench(Gpu12& g, DmlLibrary& lib, bool fp16, const std::atomic<bool>& ca
     nOut = n;
     return Sustain([&] { return std::pair<double, double>{s.Time(runs), s.FlopsPerRun() * runs}; }, kTargetSeconds,
                    cancel, out);
+}
+
+// ---------------------------------------------------------------------------------------
+// INT8 dot products (DP4a, Shader Model 6.4): each dot4add_i8packed is four 8-bit
+// multiplies and four adds. Eight independent accumulator chains per thread; each chain
+// feeds its own result back in, so the compiler cannot fold the loop away.
+// ---------------------------------------------------------------------------------------
+const char* kDp4aShader = R"(
+cbuffer C : register(b0) { uint iters; uint seed; uint2 pad; };
+RWStructuredBuffer<int> outBuf : register(u0);
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint y = 0x01FF02FEu ^ seed;
+    int a0 = int(id.x), a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3, a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    [loop] for (uint i = 0; i < iters; ++i) {
+        [unroll] for (uint k = 0; k < 4; ++k) {
+            a0 = dot4add_i8packed(uint(a0), y, a0); a1 = dot4add_i8packed(uint(a1), y, a1);
+            a2 = dot4add_i8packed(uint(a2), y, a2); a3 = dot4add_i8packed(uint(a3), y, a3);
+            a4 = dot4add_i8packed(uint(a4), y, a4); a5 = dot4add_i8packed(uint(a5), y, a5);
+            a6 = dot4add_i8packed(uint(a6), y, a6); a7 = dot4add_i8packed(uint(a7), y, a7);
+        }
+    }
+    outBuf[id.x] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
+)";
+
+class Dp4aKernel {
+public:
+    static constexpr UINT kThreads = 1u << 20;
+    static constexpr double kOpsPerIter = 4.0 * 8.0 * 8.0; // 4 unrolled x 8 chains x 8 ops
+
+    bool Init(Gpu12& g, std::string& why) {
+        g_ = &g;
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_4};
+        if (FAILED(g.dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)) ||
+            sm.HighestShaderModel < D3D_SHADER_MODEL_6_4) {
+            why = "Shader Model 6.4 not supported";
+            return false;
+        }
+        std::vector<std::uint8_t> code;
+        if (!dxc_.Compile(kDp4aShader, L"cs_6_4", L"main", code, why)) {
+            return false;
+        }
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.Num32BitValues = 4;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        D3D12_ROOT_SIGNATURE_DESC rs{};
+        rs.NumParameters = 2;
+        rs.pParameters = params;
+        ComPtr<ID3DBlob> blob, error;
+        if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, blob.Put(), error.Put())) ||
+            FAILED(g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_ID3D12RootSignature,
+                                              root_.PutVoid()))) {
+            why = "Root signature failed";
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root_.Get();
+        pd.CS = {code.data(), code.size()};
+        out_ = g.Buffer(kThreads * 4ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (FAILED(g.dev->CreateComputePipelineState(&pd, IID_ID3D12PipelineState, pso_.PutVoid())) || !out_) {
+            why = "INT8 pipeline failed";
+            return false;
+        }
+        return true;
+    }
+
+    // GPU seconds for one dispatch of `iters` loop iterations (or < 0).
+    double Run(UINT iters) {
+        Gpu12& g = *g_;
+        if (!g.Begin()) {
+            return -1;
+        }
+        g.list->SetComputeRootSignature(root_.Get());
+        g.list->SetPipelineState(pso_.Get());
+        const UINT k[4] = {iters, ++seed_, 0, 0};
+        g.list->SetComputeRoot32BitConstants(0, 4, k, 0);
+        g.list->SetComputeRootUnorderedAccessView(1, out_->GetGPUVirtualAddress());
+        g.list->EndQuery(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        g.list->Dispatch(kThreads / 256, 1, 1);
+        g.list->EndQuery(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        g.list->ResolveQueryData(g.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, g.readback.Get(), 0);
+        if (!g.SubmitAndWait()) {
+            return -1;
+        }
+        return g.ReadSeconds();
+    }
+
+    // Iterations so one dispatch takes about a quarter of a measurement chunk.
+    UINT Calibrate() {
+        UINT iters = 16;
+        for (int i = 0; i < 12; ++i) {
+            const double t = Run(iters);
+            if (t <= 0) {
+                return 0;
+            }
+            if (t > kChunkSeconds / 8 || iters >= (1u << 20)) {
+                return std::max(1u, static_cast<UINT>(iters * (kChunkSeconds / 4) / t));
+            }
+            iters *= 4;
+        }
+        return iters;
+    }
+
+private:
+    Dxc dxc_; // first: the compiler DLL is unloaded last
+    Gpu12* g_ = nullptr;
+    ComPtr<ID3D12RootSignature> root_;
+    ComPtr<ID3D12PipelineState> pso_;
+    ComPtr<ID3D12Resource> out_;
+    UINT seed_ = 0;
+};
+
+bool Dp4aBench(Gpu12& g, const std::atomic<bool>& cancel, Sustained& out, std::string& detail) {
+    Dp4aKernel k;
+    if (!k.Init(g, detail)) {
+        return false;
+    }
+    const UINT iters = k.Calibrate();
+    if (iters == 0) {
+        detail = "INT8 kernel failed";
+        return false;
+    }
+    const double ops = static_cast<double>(Dp4aKernel::kThreads) * iters * Dp4aKernel::kOpsPerIter;
+    detail = WithThousands(Dp4aKernel::kThreads) + " threads x " + WithThousands(iters * 32ULL) +
+             " dot4add, Shader Model 6.4";
+    return Sustain([&] { return std::pair<double, double>{k.Run(iters), ops}; }, kTargetSeconds, cancel, out);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -931,6 +1087,18 @@ void FormatFlops(double fps, std::string& value, std::string& unit) {
     value = buf;
 }
 
+void FormatOps(double ops, std::string& value, std::string& unit) {
+    char buf[32];
+    if (ops >= 1e12) {
+        std::snprintf(buf, sizeof buf, "%.2f", ops / 1e12);
+        unit = "TOPS";
+    } else {
+        std::snprintf(buf, sizeof buf, "%.1f", ops / 1e9);
+        unit = "GOPS";
+    }
+    value = buf;
+}
+
 int PeakPercent(const BenchResult& r) {
     if (!r.ok || r.peak <= 0 || r.number <= 0) {
         return -1;
@@ -1001,7 +1169,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         }
         Sustained s;
         UINT n = 0;
-        if (ok12 && GemmBench(g12, dml, true, cancel, s, n)) {
+        if (ok12 && GemmBench(g12, dml, GemmKind::Fp16, cancel, s, n)) {
             fp16 = s.rate;
             BenchResult r{"fp16-gemm", "Tensor / neural (FP16 matrix multiply)", "", "", "", fp16, true, 0, {}, 0, 0};
             FormatFlops(fp16, r.value, r.unit);
@@ -1018,7 +1186,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         if (!step("Neural baseline: FP32 matrix multiply (DirectML)", 30)) {
             return out;
         }
-        if (ok12 && GemmBench(g12, dml, false, cancel, s, n)) {
+        if (ok12 && GemmBench(g12, dml, GemmKind::Fp32, cancel, s, n)) {
             fp32 = s.rate;
             BenchResult r{"fp32-gemm", "Neural baseline (FP32 matrix multiply)", "", "", "", fp32, true, 0, {}, 0, 0};
             FormatFlops(fp32, r.value, r.unit);
@@ -1031,6 +1199,54 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
         } else {
             out.push_back(Failed("fp32-gemm", "Neural baseline (FP32 matrix multiply)", "DirectML could not run FP32 GEMM"));
         }
+        // --- INT8 (quantised AI): matrix multiply through DirectML, and shader DP4a ---
+        double int8Mm = 0, int8Dp4a = 0;
+        if (!step("INT8 matrix multiply (DirectML)", 38)) {
+            return out;
+        }
+        if (ok12 && GemmBench(g12, dml, GemmKind::Int8, cancel, s, n)) {
+            int8Mm = s.rate;
+            BenchResult r{"int8-gemm", "INT8 matrix multiply (DirectML)", "", "", "", int8Mm, true, 0, {}, 0, 0};
+            FormatOps(int8Mm, r.value, r.unit);
+            r.detail = std::to_string(n) + "\xC2\xB3 INT8 \xE2\x86\x92 INT32, " + SustainedDetail(s) + ", DirectML " +
+                       dml.version;
+            if (haveSpec) {
+                setPeak(r, PeakTensorInt8(spec.cores, spec.architecture, sampler.GpuMHz()), false);
+            }
+            setPower(r);
+            out.push_back(r);
+        } else {
+            out.push_back(Failed("int8-gemm", "INT8 matrix multiply (DirectML)",
+                                 ok12 ? "DirectML could not run INT8 matrix multiply" : "No Direct3D 12 device"));
+        }
+        if (!step("INT8 dot products (DP4a)", 44)) {
+            return out;
+        }
+        std::string dp4aDetail;
+        if (ok12 && Dp4aBench(g12, cancel, s, dp4aDetail)) {
+            int8Dp4a = s.rate;
+            BenchResult r{"int8-dp4a", "INT8 dot products (DP4a shader)", "", "", "", int8Dp4a, true, 0, {}, 0, 0};
+            FormatOps(int8Dp4a, r.value, r.unit);
+            r.detail = dp4aDetail + ", " + SustainedDetail(s);
+            if (haveSpec) {
+                setPeak(r, PeakInt8Dp4a(spec.cores, spec.architecture, sampler.GpuMHz()), false);
+            }
+            setPower(r);
+            out.push_back(r);
+        } else {
+            out.push_back(Failed("int8-dp4a", "INT8 dot products (DP4a shader)",
+                                 dp4aDetail.empty() ? "INT8 shader failed" : dp4aDetail));
+        }
+        if (int8Mm > 0 && int8Dp4a > 0) {
+            // Tell the user whether DirectML's INT8 reached the Tensor cores.
+            for (BenchResult& r : out) {
+                if (r.id == "int8-gemm") {
+                    r.detail += int8Mm > 1.8 * int8Dp4a ? "; faster than DP4a: Tensor cores / matrix engines"
+                                                         : "; not faster than DP4a: no INT8 matrix engines used";
+                }
+            }
+        }
+
         if (fp16 > 0 && fp32 > 0) {
             BenchResult r{"tensor-speedup", "Tensor speed-up (FP16 vs FP32)", "", "x", "", fp16 / fp32, true, 0, {}, 0, 0};
             char buf[32];
@@ -1043,7 +1259,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
     }
 
     // --- D3D11 compute ---
-    if (!step("FP32 shader compute", 48)) {
+    if (!step("FP32 shader compute", 54)) {
         return out;
     }
     Sustained s;
@@ -1059,7 +1275,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
     } else {
         out.push_back(Failed("fp32-compute", "FP32 shader compute", ok11 ? "Compute shader failed" : "No Direct3D 11 device"));
     }
-    if (!step("Memory bandwidth", 66)) {
+    if (!step("Memory bandwidth", 70)) {
         return out;
     }
     if (ok11 && BandwidthBench(g11, cancel, s)) {
@@ -1075,7 +1291,7 @@ std::vector<BenchResult> RunBenchmarks(const AdapterInfo& info, const BenchProgr
     } else {
         out.push_back(Failed("bandwidth", "Memory bandwidth", "Compute shader failed"));
     }
-    if (!step("Physics simulation (N-body)", 82)) {
+    if (!step("Physics simulation (N-body)", 85)) {
         return out;
     }
     UINT bodies = 0;

@@ -112,6 +112,12 @@ int main() {
     Expect(near(PeakBandwidth(7000, 192), 336e9), "bandwidth 2060 stock");
     Expect(near(PeakBandwidth(7752, 192), 372.096e9), "bandwidth 2060 memory OC");
 
+    // INT8 peaks: RTX 2060 (Turing, 1,920 cores = 30 SMs) at 1,680 MHz.
+    Expect(near(PeakInt8Dp4a(1920, "Turing", 1680), 30.0 * 512 * 1680e6), "int8 dp4a peak rtx 2060");
+    Expect(near(PeakTensorInt8(1920, "Turing", 1680), 2.0 * 30 * 1024 * 1680e6), "int8 tensor peak rtx 2060");
+    Expect(PeakInt8Dp4a(1920, "Pascal", 1680) == 0 && PeakTensorInt8(2560, "Pascal", 1600) == 0,
+           "int8 peaks unknown before Turing");
+
     // Board power lines.
     Expect(PowerLine(112.4, 158.2, 6.55e12, true), "112 W avg \xC2\xB7 158 W peak \xC2\xB7 58.3 GFLOPS/W", "power line flops");
     Expect(PowerLine(50, 60, 7.5e12, true), "50 W avg \xC2\xB7 60 W peak \xC2\xB7 150 GFLOPS/W", "power line >=100 no decimals");
@@ -297,6 +303,59 @@ int main() {
             }
         }
         Expect(apart, "ray-traced spheres never overlap");
+        // INT8 quantisation.
+        const std::int8_t q4[4] = {1, -2, 127, -127};
+        Expect(PackInt8(q4) == 0x817FFE01u, "int8 pack order (lowest byte first)");
+        Expect(Dot4AddI8(PackInt8(q4), PackInt8(q4), 5) == 5 + 1 + 4 + 16129 + 16129, "dot4add reference");
+        Expect(QuantizeValue(0.5f, 1.0f / 127) == 64 && QuantizeValue(9.0f, 0.01f) == 127 &&
+                   QuantizeValue(-9.0f, 0.01f) == -127,
+               "int8 rounding and clamping");
+        {
+            const Cppn net = MakeCppn(1234);
+            const Int8Layer L = QuantizeInt8(net.weights[1], 128, 128);
+            Expect(L.packed.size() == 128 * 32, "int8 layer packed size");
+            float worst = 0;
+            for (unsigned r = 0; r < 128; ++r) {
+                for (unsigned c = 0; c < 128; ++c) {
+                    const std::uint32_t word = L.packed[c * 32 + r / 4];
+                    const auto qv = static_cast<std::int8_t>((word >> (8 * (r % 4))) & 0xFFu);
+                    worst = std::max(worst, std::fabs(static_cast<float>(qv) * L.scale - net.weights[1][r * 128 + c]));
+                }
+            }
+            Expect(worst <= L.scale * 0.5f + 1e-6f, "int8 dequantisation error within half a step");
+            // A quantised dot product matches the float one closely.
+            std::int8_t a8[128];
+            float af[128];
+            for (int i = 0; i < 128; ++i) {
+                af[i] = std::tanh(0.03f * static_cast<float>(i - 64));
+                a8[i] = QuantizeValue(af[i], 1.0f / 127);
+            }
+            std::int32_t acc = 0;
+            for (int i = 0; i < 32; ++i) {
+                acc = Dot4AddI8(PackInt8(a8 + 4 * i), L.packed[7 * 32 + i], acc);
+            }
+            double ref = 0;
+            for (int i = 0; i < 128; ++i) {
+                ref += af[i] * net.weights[1][static_cast<std::size_t>(i) * 128 + 7];
+            }
+            Expect(std::fabs(acc * (L.scale / 127.0) - ref) < 0.05 * (1 + std::fabs(ref)), "int8 dot product ~ float");
+        }
+
+        bool placesOk = RtPlaceCount() == 4;
+        for (int place = 0; place < RtPlaceCount(); ++place) {
+            const auto objs = RtObjects(place, 3.7);
+            placesOk = placesOk && !objs.empty() && objs.size() <= kRtMaxObjects && objs[0].kind == 0;
+            for (const auto& ob : objs) {
+                placesOk = placesOk && std::isfinite(ob.x) && std::isfinite(ob.y) && std::isfinite(ob.z) && (ob.kind == 0 || (ob.sx > 0 &&
+                           ob.sy > 0 && ob.sz > 0));
+            }
+            const RtPlace& pl = RtPlaceAt(place);
+            placesOk = placesOk && pl.bounces >= 1 && std::fabs(pl.sun[0] * pl.sun[0] + pl.sun[1] * pl.sun[1] +
+                                                                pl.sun[2] * pl.sun[2] - 1.0f) < 1e-4f;
+        }
+        Expect(placesOk, "ray tracing places: valid objects, floor first, unit sun");
+        Expect(RtObjects(2, 0).size() > 700, "city has hundreds of buildings");
+        Expect(RtObjects(3, 0).size() == 401, "crystal garden has 400 spheres");
         Expect(aboveFloor, "ray-traced spheres stay above the floor");
     }
 

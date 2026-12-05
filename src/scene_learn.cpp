@@ -6,6 +6,7 @@
 
 #include <d2d1.h>
 #include <dwrite.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,8 @@ constexpr IID kIID_IDWriteFactory = {0xb859ee5a, 0xd838, 0x4b5b, {0xa2, 0xe8, 0x
 constexpr float kLearningRate = 2e-3f;
 constexpr float kBeta1 = 0.9f, kBeta2 = 0.99f;
 constexpr unsigned kStepsPerPicture = 4000;
-constexpr int kPictures = 3;
+constexpr int kPictures = 3;      // built-in pictures
+constexpr int kCustomPicture = 3; // the user's own picture
 
 const char* kLearnShader = R"(
 cbuffer C : register(b0) {
@@ -286,8 +288,8 @@ public:
         UnbindAll();
         timer_.End(gpu_.ctx, flops);
         ReadLoss();
-        if (dt > 0 && step_ >= kStepsPerPicture) {
-            picture_ = (picture_ + 1) % kPictures;
+        if (dt > 0 && step_ >= kStepsPerPicture && picture_ != kCustomPicture) {
+            picture_ = (picture_ + 1) % kPictures; // the user's own picture keeps learning
             Reset();
         }
     }
@@ -335,7 +337,8 @@ public:
         // Label and frame of the inset.
         o.Box(inset_[0] - 2, inset_[1] - 2, inset_[2] + 2, inset_[3] + 2, 0xFFFFFF, 0.6f, false, 4);
         o.Box(inset_[0], inset_[1] - 24, inset_[0] + 160, inset_[1] - 4, 0x05070B, 0.7f, true, 6);
-        o.Label("Target picture", inset_[0] + 8, inset_[1] - 23, inset_[2], inset_[1] - 4, 0xE8ECF2, 1);
+        o.Label(picture_ == kCustomPicture ? "Your picture" : "Target picture", inset_[0] + 8, inset_[1] - 23,
+                inset_[2], inset_[1] - 4, 0xE8ECF2, 1);
         // PSNR curve: how close the network's drawing is to the target.
         const float w = 300, h = 120;
         const float l = 16, b = o.Height() - 52, t = b - h, r = l + w;
@@ -374,10 +377,16 @@ public:
                       Thousands(step_).c_str(), stepsPerFrame_, Thousands(batch_).c_str(), psnr_,
                       FlopsText(timer_.Rate()).c_str());
         h.work = buf;
-        std::snprintf(buf, sizeof buf, "Network 42 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 3 (ReLU), Adam   \xC2\xB7   picture %d of %d, next at step %s",
-                      picture_ + 1, kPictures, Thousands(kStepsPerPicture).c_str());
+        if (picture_ == kCustomPicture) {
+            std::snprintf(buf, sizeof buf, "Network 42 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 3 (ReLU), Adam   \xC2\xB7   your picture: %s",
+                          customName_.c_str());
+        } else {
+            std::snprintf(buf, sizeof buf, "Network 42 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 128 \xE2\x86\x92 3 (ReLU), Adam   \xC2\xB7   picture %d of %d, next at step %s",
+                          picture_ + 1, kPictures, Thousands(kStepsPerPicture).c_str());
+        }
         h.detail = buf;
-        h.keys = "+ / \xE2\x88\x92  training speed     N  next picture     Space  pause     R  start learning again";
+        h.keys = "O  your own picture (or drop a file here)     N  next picture     + / \xE2\x88\x92  training speed     Space  pause"
+                 "     R  start again";
         h.gpuMs = timer_.Ms();
     }
 
@@ -387,10 +396,67 @@ public:
         } else if ((k == VK_OEM_MINUS || k == VK_SUBTRACT) && stepsPerFrame_ > 1) {
             stepsPerFrame_ /= 2;
         } else if (k == 'N') {
-            picture_ = (picture_ + 1) % kPictures;
+            const int count = custom_.empty() ? kPictures : kPictures + 1;
+            picture_ = (picture_ + 1) % count;
             Reset();
         }
     }
+
+    // The user's picture: any format Windows can decode, cropped to the training frame's
+    // shape and scaled to its size.
+    bool OpenFile(const std::wstring& path, std::string& why) override {
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICBitmapDecoder> dec;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICBitmapClipper> clip;
+        ComPtr<IWICBitmapScaler> scaler;
+        ComPtr<IWICFormatConverter> conv;
+        UINT sw = 0, sh = 0;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory,
+                                    wic.PutVoid())) ||
+            FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+                                                  dec.Put())) ||
+            FAILED(dec->GetFrame(0, frame.Put())) || FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) {
+            why = "This file is not a picture Windows can open";
+            return false;
+        }
+        const double want = static_cast<double>(tw_) / static_cast<double>(th_);
+        WICRect r{0, 0, static_cast<INT>(sw), static_cast<INT>(sh)};
+        if (static_cast<double>(sw) / sh > want) {
+            r.Width = std::max(1, static_cast<INT>(sh * want));
+            r.X = (static_cast<INT>(sw) - r.Width) / 2;
+        } else {
+            r.Height = std::max(1, static_cast<INT>(sw / want));
+            r.Y = (static_cast<INT>(sh) - r.Height) / 2;
+        }
+        std::vector<std::uint8_t> px(static_cast<std::size_t>(tw_) * th_ * 4);
+        if (FAILED(wic->CreateBitmapClipper(clip.Put())) || FAILED(clip->Initialize(frame.Get(), &r)) ||
+            FAILED(wic->CreateBitmapScaler(scaler.Put())) ||
+            FAILED(scaler->Initialize(clip.Get(), tw_, th_, WICBitmapInterpolationModeFant)) ||
+            FAILED(wic->CreateFormatConverter(conv.Put())) ||
+            FAILED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                    WICBitmapPaletteTypeCustom)) ||
+            FAILED(conv->CopyPixels(nullptr, tw_ * 4, static_cast<UINT>(px.size()), px.data()))) {
+            why = "The picture could not be read";
+            return false;
+        }
+        // Transparent parts over the same dark background as the built-in pictures.
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            const unsigned a = px[i + 3];
+            static const unsigned kBg[3] = {0x1E, 0x12, 0x0E}; // B, G, R
+            for (int c = 0; c < 3; ++c) {
+                px[i + c] = static_cast<std::uint8_t>((px[i + c] * a + kBg[c] * (255 - a)) / 255);
+            }
+            px[i + 3] = 255;
+        }
+        custom_ = std::move(px);
+        const std::size_t slash = path.find_last_of(L"\\/");
+        customName_ = Narrow((slash == std::wstring::npos ? path : path.substr(slash + 1)).c_str());
+        picture_ = kCustomPicture;
+        Reset();
+        return true;
+    }
+    bool AcceptsFiles() const override { return true; }
 
     void Prepare() override {
         timer_.SetSync(true);
@@ -456,6 +522,10 @@ private:
 
     // The three pictures the network learns (drawn in DIPs = pixels of the target).
     void DrawPicture(int which) {
+        if (which == kCustomPicture && !custom_.empty()) {
+            gpu_.ctx->UpdateSubresource(target_.Get(), 0, nullptr, custom_.data(), tw_ * 4, 0);
+            return;
+        }
         const float W = static_cast<float>(tw_), H = static_cast<float>(th_);
         ComPtr<ID2D1SolidColorBrush> brush;
         painter_->BeginDraw();
@@ -724,6 +794,8 @@ private:
     int resets_ = 0;
     double psnr_ = 0;
     std::deque<std::pair<unsigned, double>> history_;
+    std::vector<std::uint8_t> custom_; // the user's picture, BGRA at the target size
+    std::string customName_;
     float inset_[4] = {0, 0, 0, 0};
     float scale_ = 1.0f;
     UINT frameW_ = 0, frameH_ = 0;

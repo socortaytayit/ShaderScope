@@ -189,6 +189,18 @@ double PeakTensorFp16(unsigned cudaCores, const std::string& a, double gpuMHz) {
     return perSm == 0 ? 0 : static_cast<double>(cudaCores / perSm) * 1024.0 * gpuMHz * 1e6;
 }
 
+double PeakTensorInt8(unsigned cudaCores, const std::string& a, double gpuMHz) {
+    return 2.0 * PeakTensorFp16(cudaCores, a, gpuMHz);
+}
+
+double PeakInt8Dp4a(unsigned cudaCores, const std::string& a, double gpuMHz) {
+    if (a != "Turing" && a != "Ampere" && a != "Ada Lovelace" && a != "Blackwell") {
+        return 0;
+    }
+    const unsigned perSm = CoresPerSm(a);
+    return perSm == 0 ? 0 : static_cast<double>(cudaCores / perSm) * 64.0 * 8.0 * gpuMHz * 1e6;
+}
+
 double PeakBandwidth(double memMHz, unsigned busWidthBits) { return memMHz * 1e6 * 2.0 * busWidthBits / 8.0; }
 
 namespace {

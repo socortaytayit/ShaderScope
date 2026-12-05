@@ -49,7 +49,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "--report exited with $($p.ExitCode)" }
           $r = Get-Content report.txt -Raw
           Write-Host $r
-          foreach ($s in 'ShaderScope 1.4.0', '==== Graphics Card ====', '==== Sensors ====',
+          foreach ($s in 'ShaderScope 1.5.0', '==== Graphics Card ====', '==== Sensors ====',
                          '==== DirectX 12 ====', '==== Shader Model ====', '==== Video ====',
                          '==== DirectX 11 ====', '==== Displays ====', 'Highest shader model',
                          'Shader Model 6.10', 'Agility SDK, bundled') {
@@ -58,7 +58,7 @@ jobs:
 
       - name: "Test: benchmarks run (tensor/DirectML, FP32, bandwidth, N-body)"
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           $p = Start-Process -FilePath dist/ShaderScope/ShaderScope.exe `
                  -ArgumentList '--benchmark', "$PWD\benchmark.txt", '--include-software' -Wait -PassThru
@@ -71,10 +71,12 @@ jobs:
           }
           if ($r -notmatch 'FP32 shader compute\s+[0-9.]+ (G|T)FLOPS') { throw "FP32 compute did not produce a number" }
           if ($r -notmatch 'Physics simulation \(N-body gravity\)\s+[0-9.]+ (G|T)FLOPS') { throw "N-body failed its CPU result check" }
+          if ($r -notmatch 'INT8 dot products \(DP4a shader\)\s+[0-9.]+ (G|T)OPS') { throw "INT8 DP4a did not produce a number" }
+          if (-not $r.Contains('INT8 matrix multiply (DirectML)')) { throw "benchmark output is missing the INT8 matrix multiply" }
 
-      - name: "Test: screenshots of every tab and all 7 Watch scenes (--capture, with benchmark)"
+      - name: "Test: screenshots of every tab, all 8 Watch scenes and every ray tracing place (--capture, with benchmark)"
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           $p = Start-Process -FilePath dist/ShaderScope/ShaderScope.exe `
                  -ArgumentList '--capture', "$PWD\screenshots", '--include-software', '--with-benchmark' -Wait -PassThru
@@ -82,7 +84,7 @@ jobs:
           $png | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
           if (Test-Path screenshots/watch-errors.txt) { Get-Content screenshots/watch-errors.txt }
           if ($p.ExitCode -ne 0) { throw "--capture exited with $($p.ExitCode)" }
-          if ($png.Count -lt 15) { throw "expected 15 screenshots (8 tabs + 7 Watch scenes), got $($png.Count)" }
+          if ($png.Count -lt 19) { throw "expected 19 screenshots (8 tabs + 8 Watch scenes + 3 more ray tracing places), got $($png.Count)" }
           if (($png | Where-Object Length -lt 5000).Count -gt 0) { throw "a screenshot is empty" }
 
       - name: Zip

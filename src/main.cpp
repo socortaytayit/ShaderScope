@@ -274,7 +274,7 @@ enum HitId {
     kHitSaveBench = 7,
     kHitWatchGalaxy = 8,
     kHitWatchNeural = 9,
-    kHitWatchLast = 14, // kHitWatchGalaxy + scene index, 7 scenes
+    kHitWatchLast = 15, // kHitWatchGalaxy + scene index, 8 scenes
     kHitTab0 = 100,
 };
 
@@ -1030,11 +1030,12 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
     {
         const std::wstring text =
             L"See the GPU at work in its own window: a galaxy collision with the same N-body math as the physics "
-            L"test, neural-network art on Tensor cores, a network learning to draw, water, sand, cloth and real-time "
-            L"ray tracing. Live FPS, GPU time, throughput, clock and watts.";
+            L"test, neural-network art on Tensor cores, a network learning to draw (your own picture too), water, "
+            L"sand, cloth, real-time ray tracing in four places, and FP32 versus INT8 side by side. Live FPS, GPU "
+            L"time, throughput, clock and watts.";
         static const wchar_t* const kLabels[ss::kWatchSceneCount] = {L"Galaxy",     L"Neural art", L"AI learns",
                                                                      L"Water",      L"Sand",       L"Ray tracing",
-                                                                     L"Cloth"};
+                                                                     L"Cloth",      L"INT8"};
         const float textH = p.Measure(text, F12W, w - 2 * in).height;
         // Buttons flow left to right and wrap.
         float bx = 0, rowsH = 34.0f;
@@ -1075,6 +1076,8 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
         {"fp16-gemm", "Tensor / neural (FP16 matrix multiply)", kGreen},
         {"fp32-gemm", "Neural baseline (FP32 matrix multiply)", kBlue},
         {"tensor-speedup", "Tensor speed-up (FP16 vs FP32)", kPurple},
+        {"int8-gemm", "INT8 matrix multiply (DirectML)", kPurple},
+        {"int8-dp4a", "INT8 dot products (DP4a shader)", kPurple},
         {"fp32-compute", "FP32 shader compute", kBlue},
         {"bandwidth", "Memory bandwidth", kOrange},
         {"nbody", "Physics simulation (N-body gravity)", kGreen},
@@ -1127,7 +1130,7 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
             }
         }
     }
-    cy += 3.0f * (th + 8.0f) + 2.0f;
+    cy += static_cast<float>((std::size(specs) + 1) / 2) * (th + 8.0f) + 2.0f;
 
     cy += HistoryCard(p, x, cy, w) + 10.0f;
 
@@ -1703,6 +1706,7 @@ void OnClick(int id) {
     case kHitWatchGalaxy + 3:
     case kHitWatchGalaxy + 4:
     case kHitWatchGalaxy + 5:
+    case kHitWatchGalaxy + 6:
     case kHitWatchLast:
         if (const AdapterInfo* a = CurrentAdapter(); a != nullptr) {
             ss::OpenWatch(*a, static_cast<ss::WatchScene>(id - kHitWatchGalaxy));
@@ -1980,17 +1984,25 @@ int RunCapture(const std::wstring& folder, bool withBenchmark) {
             {ss::WatchScene::Galaxy, L"Watch-Galaxy"},        {ss::WatchScene::Neural, L"Watch-Neural-art"},
             {ss::WatchScene::Learn, L"Watch-AI-learns"},      {ss::WatchScene::Water, L"Watch-Water"},
             {ss::WatchScene::Sand, L"Watch-Sand"},            {ss::WatchScene::RayTracing, L"Watch-Ray-tracing"},
-            {ss::WatchScene::Cloth, L"Watch-Cloth"}};
+            {ss::WatchScene::Cloth, L"Watch-Cloth"},          {ss::WatchScene::Int8, L"Watch-INT8"}};
         std::string errors;
         for (const auto& [scene, label] : scenes) {
-            ++expected;
-            wchar_t file[MAX_PATH];
-            std::swprintf(file, MAX_PATH, L"%ls\\%02d-%ls.png", folder.c_str(), expected, label);
-            std::string why;
-            if (ss::CaptureWatch(*CurrentAdapter(), scene, file, why)) {
-                ++saved;
-            } else {
-                errors += ss::Narrow(label) + ": " + why + "\n";
+            // Every set-up of scenes that have several (the ray tracing places).
+            for (int variant = 0; variant < ss::WatchVariants(scene); ++variant) {
+                ++expected;
+                wchar_t file[MAX_PATH];
+                if (variant == 0) {
+                    std::swprintf(file, MAX_PATH, L"%ls\\%02d-%ls.png", folder.c_str(), expected, label);
+                } else {
+                    std::swprintf(file, MAX_PATH, L"%ls\\%02d-%ls-place-%d.png", folder.c_str(), expected, label,
+                                  variant + 1);
+                }
+                std::string why;
+                if (ss::CaptureWatch(*CurrentAdapter(), scene, file, why, variant)) {
+                    ++saved;
+                } else {
+                    errors += ss::Narrow(label) + " " + std::to_string(variant + 1) + ": " + why + "\n";
+                }
             }
         }
         if (!errors.empty()) {

@@ -403,6 +403,173 @@ std::vector<RtSphere> RtSpheres(double t) {
     return s;
 }
 
+std::int8_t QuantizeValue(float v, float scale) {
+    if (scale <= 0) {
+        return 0;
+    }
+    const float q = std::nearbyint(v / scale);
+    return static_cast<std::int8_t>(std::clamp(q, -127.0f, 127.0f));
+}
+
+std::uint32_t PackInt8(const std::int8_t q[4]) {
+    std::uint32_t w = 0;
+    for (int j = 0; j < 4; ++j) {
+        w |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[j])) << (8 * j);
+    }
+    return w;
+}
+
+Int8Layer QuantizeInt8(const std::vector<float>& w, unsigned k, unsigned n) {
+    Int8Layer l;
+    l.k = k;
+    l.n = n;
+    float maxAbs = 0;
+    for (float v : w) {
+        maxAbs = std::max(maxAbs, std::fabs(v));
+    }
+    l.scale = maxAbs > 0 ? maxAbs / 127.0f : 1.0f;
+    l.packed.assign(static_cast<std::size_t>(n) * (k / 4), 0u);
+    for (unsigned col = 0; col < n; ++col) {
+        for (unsigned i = 0; i < k / 4; ++i) {
+            std::int8_t q[4];
+            for (unsigned j = 0; j < 4; ++j) {
+                q[j] = QuantizeValue(w[static_cast<std::size_t>(4 * i + j) * n + col], l.scale);
+            }
+            l.packed[static_cast<std::size_t>(col) * (k / 4) + i] = PackInt8(q);
+        }
+    }
+    return l;
+}
+
+std::int32_t Dot4AddI8(std::uint32_t a, std::uint32_t b, std::int32_t acc) {
+    for (int j = 0; j < 4; ++j) {
+        const auto x = static_cast<std::int8_t>((a >> (8 * j)) & 0xFFu);
+        const auto y = static_cast<std::int8_t>((b >> (8 * j)) & 0xFFu);
+        acc += static_cast<std::int32_t>(x) * static_cast<std::int32_t>(y);
+    }
+    return acc;
+}
+
+int RtPlaceCount() { return 4; }
+
+const RtPlace& RtPlaceAt(int place) {
+    static const RtPlace kPlaces[] = {
+        {"Spheres", "mirror, glass, gold and paint over a checkered floor", 4, {0, 1, 0}, 9.0f, 0.32f,
+         {0.5050763f, 0.8081220f, 0.3030458f}},
+        {"Hall of mirrors", "four mirror walls: rays bounce back and forth up to 12 times", 12, {0, 1.6f, 0}, 4.4f, 0.12f,
+         {0.3015113f, 0.9045340f, 0.3015113f}},
+        {"City", "about a thousand buildings with glass towers and mirrored windows, low sun", 4, {0, 0, 0}, 34.0f, 0.55f,
+         {0.6859943f, 0.3429972f, 0.6416330f}},
+        {"Crystal garden", "four hundred glass, gold and mirror spheres on a glossy floor", 8, {0, 0.5f, 0}, 10.0f, 0.38f,
+         {0.4082483f, 0.8164966f, 0.4082483f}},
+    };
+    const int n = RtPlaceCount();
+    return kPlaces[((place % n) + n) % n];
+}
+
+std::vector<RtObject> RtObjects(int place, double t) {
+    std::vector<RtObject> o;
+    const auto floorOf = [&](int material, float r, float g, float b) {
+        o.push_back({0, 0, 0, 0, 0, 0, 0, material, r, g, b});
+    };
+    const auto sphere = [&](float x, float y, float z, float rad, int m, float r, float g, float b) {
+        o.push_back({1, x, y, z, rad, rad, rad, m, r, g, b});
+    };
+    const auto box = [&](float x, float y, float z, float hx, float hy, float hz, int m, float r, float g, float b) {
+        o.push_back({2, x, y, z, hx, hy, hz, m, r, g, b});
+    };
+    switch (((place % RtPlaceCount()) + RtPlaceCount()) % RtPlaceCount()) {
+    case 0:
+        floorOf(0, 0.82f, 0.82f, 0.80f);
+        for (const RtSphere& s : RtSpheres(t)) {
+            sphere(s.x, s.y, s.z, s.radius, s.material, s.r, s.g, s.b);
+        }
+        break;
+    case 1: {
+        floorOf(0, 0.80f, 0.78f, 0.74f);
+        const float room = 6.0f, wall = 0.15f, h = 2.6f;
+        box(room + wall, h, 0, wall, h, room, 1, 0.94f, 0.95f, 0.97f);
+        box(-room - wall, h, 0, wall, h, room, 1, 0.94f, 0.95f, 0.97f);
+        box(0, h, room + wall, room, h, wall, 1, 0.94f, 0.95f, 0.97f);
+        box(0, h, -room - wall, room, h, wall, 1, 0.94f, 0.95f, 0.97f);
+        for (int i = 0; i < 8; ++i) { // a slowly turning ring of glossy pillars
+            const double a = t * 0.15 + i * std::numbers::pi / 4.0;
+            box(static_cast<float>(3.6 * std::cos(a)), 1.4f, static_cast<float>(3.6 * std::sin(a)), 0.22f, 1.4f, 0.22f, 4,
+                0.85f, 0.35f + 0.08f * static_cast<float>(i % 3), 0.25f);
+        }
+        static const int kMat[6] = {2, 3, 0, 1, 0, 2};
+        static const float kCol[6][3] = {{0.95f, 0.98f, 1.0f}, {1, 1, 1},       {0.25f, 0.55f, 0.95f},
+                                         {1, 1, 1},             {0.9f, 0.3f, 0.35f}, {0.9f, 1.0f, 0.95f}};
+        for (int i = 0; i < 6; ++i) {
+            const double a = -t * 0.4 + i * std::numbers::pi / 3.0;
+            const float r = 0.45f;
+            sphere(static_cast<float>(1.8 * std::cos(a)), static_cast<float>(r + std::fabs(std::sin(t * 1.3 + i)) * 0.8),
+                   static_cast<float>(1.8 * std::sin(a)), r, kMat[i], kCol[i][0], kCol[i][1], kCol[i][2]);
+        }
+        break;
+    }
+    case 2: {
+        floorOf(0, 0.36f, 0.37f, 0.40f);
+        Lcg r(2024);
+        constexpr int kGrid = 32;
+        constexpr float kStep = 2.2f;
+        for (int gz = 0; gz < kGrid; ++gz) {
+            for (int gx = 0; gx < kGrid; ++gx) {
+                const float x = (static_cast<float>(gx) - (kGrid - 1) / 2.0f) * kStep;
+                const float z = (static_cast<float>(gz) - (kGrid - 1) / 2.0f) * kStep;
+                const double u = r.Uniform(), v = r.Uniform(), w = r.Uniform();
+                if ((gx % 8 == 3) || (gz % 8 == 5)) {
+                    continue; // avenues
+                }
+                const float d = std::sqrt(x * x + z * z) / 25.0f;
+                const float height = static_cast<float>(0.4 + u * (1.0 + 9.0 * std::exp(-d * d * 2.5)));
+                const float hw = static_cast<float>(0.55 + 0.3 * v);
+                int m = 0;
+                float cr = 0.72f, cg = 0.70f, cb = 0.66f;
+                if (height > 5.0f && w < 0.55) {
+                    m = 2; // glass tower
+                    cr = 0.75f, cg = 0.88f, cb = 0.95f;
+                } else if (w < 0.12) {
+                    m = 1;
+                    cr = 0.85f, cg = 0.9f, cb = 0.95f;
+                } else if (w < 0.18) {
+                    m = 3;
+                } else {
+                    const float tone = static_cast<float>(0.55 + 0.35 * w);
+                    cr = tone, cg = tone * 0.97f, cb = tone * 0.92f;
+                }
+                box(x, height, z, hw, height, hw, m, cr, cg, cb);
+            }
+        }
+        for (int i = 0; i < 24; ++i) { // drones
+            const double a = t * (0.12 + 0.01 * i) + i * 0.7;
+            const double rad = 8 + (i % 6) * 4.0;
+            sphere(static_cast<float>(rad * std::cos(a)), static_cast<float>(9.5 + (i % 4) * 1.3 + std::sin(t + i)),
+                   static_cast<float>(rad * std::sin(a)), 0.45f, i % 3 == 0 ? 3 : (i % 3 == 1 ? 1 : 2), 1, 1, 1);
+        }
+        break;
+    }
+    default: {
+        floorOf(4, 0.10f, 0.11f, 0.14f);
+        Lcg r(77);
+        for (int gz = 0; gz < 20; ++gz) {
+            for (int gx = 0; gx < 20; ++gx) {
+                const double jx = r.Uniform() - 0.5, jz = r.Uniform() - 0.5, k = r.Uniform(), c = r.Uniform();
+                const float rad = static_cast<float>(0.18 + 0.14 * k);
+                const float x = static_cast<float>((gx - 9.5) * 0.85 + jx * 0.3);
+                const float z = static_cast<float>((gz - 9.5) * 0.85 + jz * 0.3);
+                const float y = rad + static_cast<float>(0.25 * (0.5 + 0.5 * std::sin(t * 1.2 + gx * 0.5 + gz * 0.7)));
+                const int m = c < 0.6 ? 2 : (c < 0.8 ? 3 : 1);
+                const float hue = static_cast<float>(gx + gz) / 38.0f;
+                sphere(x, y, z, rad, m, 0.75f + 0.25f * hue, 0.9f, 1.0f - 0.25f * hue);
+            }
+        }
+        break;
+    }
+    }
+    return o;
+}
+
 void Icosphere(int subdivisions, std::vector<float>& vertices, std::vector<std::uint32_t>& indices) {
     const float p = (1.0f + std::sqrt(5.0f)) / 2.0f;
     std::vector<std::array<float, 3>> v = {{-1, p, 0}, {1, p, 0},  {-1, -p, 0}, {1, -p, 0}, {0, -1, p},  {0, 1, p},

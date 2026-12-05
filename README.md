@@ -21,7 +21,7 @@ so a newer Agility SDK can be dropped into the `D3D12` folder without rebuilding
 | **Video** | Every hardware decode profile the driver reports (H.264, HEVC 8/10/12-bit, 4:2:2, 4:4:4, VP9, AV1, ...) with its maximum resolution, and H.264/HEVC/AV1 hardware encode |
 | **DirectX 11** | Feature level, threading, 11.1-11.4 options |
 | **Displays** | Each monitor: name, connection (HDMI/DisplayPort), resolution, refresh rate, bit depth, HDR state, luminance; variable refresh (tearing) support |
-| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s), checked against a CPU reference. A 3-second warm-up brings the GPU to boost clocks, then each test is measured for about 3 seconds of GPU time (about 30 seconds in all) and shows its run-to-run spread; each GPU submission stays far below the Windows GPU timeout. Every tile shows its share of the theoretical peak at the measured clock and, on NVIDIA, the **board power** during the test (average, peak and GFLOPS per watt); the run's peak power is compared with the card's power limit, so power throttling is visible |
+| **Benchmark** | **Tensor / neural**: FP16 matrix multiply through DirectML (Tensor cores / matrix engines where present) vs FP32, with the Tensor speed-up; **INT8** (quantised AI): 8-bit matrix multiply through DirectML (INT8 -> INT32, compared with the Tensor-core INT8 peak) and 8-bit dot products in shaders (`dot4add_i8packed`, DP4a, Shader Model 6.4), in TOPS; **FP32 shader compute** (TFLOPS); **memory bandwidth** (GB/s); **physics simulation**: all-pairs N-body gravity (GFLOPS, interactions/s), checked against a CPU reference. A 3-second warm-up brings the GPU to boost clocks, then each test is measured for about 3 seconds of GPU time (about 40 seconds in all) and shows its run-to-run spread; each GPU submission stays far below the Windows GPU timeout. Every tile shows its share of the theoretical peak at the measured clock and, on NVIDIA, the **board power** during the test (average, peak and GFLOPS per watt); the run's peak power is compared with the card's power limit, so power throttling is visible |
 
 Values are coloured: green = supported, red = not supported, grey = not reported by the driver.
 **Ctrl+C** copies the current tab as text, **Ctrl+Tab** switches tabs, **F5** refreshes, and
@@ -29,19 +29,20 @@ Values are coloured: green = supported, red = not supported, grey = not reported
 
 ### Watch window
 
-**Watch it live** on the Benchmark tab opens a separate window with seven real-time scenes
-(keys `1`-`7` or the pills at the top) and a HUD with FPS, GPU time, throughput, GPU clock,
+**Watch it live** on the Benchmark tab opens a separate window with eight real-time scenes
+(keys `1`-`8` or the pills at the top) and a HUD with FPS, GPU time, throughput, GPU clock,
 watts, temperature and load:
 
 | # | Scene | What runs on the GPU |
 |---|---|---|
 | 1 | **Galaxy** | Two disk galaxies collide: all-pairs N-body gravity with the benchmark's kernel (D3D11 compute), 4,096-131,072 bodies (`+`/`-`), drag to rotate, wheel to zoom |
 | 2 | **Neural art** | A neural network (8 -> 7 x 128 -> 4) computes every pixel, ~100 GFLOP per frame, FP16 through DirectML on Tensor cores; `P` palette, `N` new network |
-| 3 | **AI learns** | A network (42 -> 3 x 128 -> 3, ReLU) is trained live to redraw a picture from pixel positions: forward and backward matrix multiplies and the Adam optimiser in compute shaders; PSNR curve, target inset; `+`/`-` training speed, `N` next picture |
+| 3 | **AI learns** | A network (42 -> 3 x 128 -> 3, ReLU) is trained live to redraw a picture from pixel positions: forward and backward matrix multiplies and the Adam optimiser in compute shaders; PSNR curve, target inset; `O` (or drop a file on the window) learns **your own picture** (PNG, JPG, BMP, GIF, TIFF, ...), `+`/`-` training speed, `N` next picture |
 | 4 | **Water** | Particle fluid (double-density relaxation) with a GPU neighbour grid (count, prefix sum, scatter); drag to stir, arrow keys tilt the tank |
 | 5 | **Sand** | Falling-sand cellular automaton in 2 x 2 blocks; drag pours sand, right-drag builds walls, `E` eraser, `C` clear |
-| 6 | **Ray tracing** | Mirror, glass, gold and painted spheres with shadows, reflections and refraction: DirectX Raytracing 1.1 inline ray queries (RT cores), acceleration structure rebuilt every frame; `B` bounces, drag/wheel camera. Needs DXR 1.1 (e.g. GeForce RTX, Radeon RX 6000+, Arc) |
+| 6 | **Ray tracing** | DirectX Raytracing 1.1 inline ray queries (RT cores) with shadows, reflections and refraction, acceleration structure rebuilt every frame, in four places (`P`): **Spheres** (mirror, glass, gold, paint); **Hall of mirrors** (four mirror walls, up to 12 bounces); **City** (about 800 buildings, glass towers, mirrored windows, flying drones, low sun); **Crystal garden** (400 glass, gold and mirror spheres on a glossy floor, 8 bounces). `B` bounces (up to 16), drag/wheel camera. Needs DXR 1.1 (e.g. GeForce RTX, Radeon RX 6000+, Arc) |
 | 7 | **Cloth** | A flag in gusting wind, position-based dynamics with structural, shear and bend links; drag pulls it, right-drag cuts it, `W` wind, `T` tearing |
+| 8 | **INT8** | The Neural-art network computed twice: in FP32 and with weights and activations quantised to 8 bits (DP4a, Shader Model 6.4). Split view (drag the divider) or the difference image (`D`), with the time and throughput of each and the PSNR between them; `N` new network |
 
 `Space` pauses, `R` restarts, `F11` is full screen, `Esc` closes. The ray-tracing shader is
 compiled at run time by the bundled DirectX Shader Compiler (`dxcompiler.dll`, `dxil.dll`).
@@ -61,7 +62,7 @@ Command line:
 |---|---|
 | `--report <file>` | Write a text report of every GPU and exit |
 | `--benchmark <file>` | Run the benchmarks on every GPU, write the results and exit |
-| `--capture <folder>` | Save a PNG of every tab and exit (with `--with-benchmark`, also one of each of the 7 Watch scenes) |
+| `--capture <folder>` | Save a PNG of every tab and exit (with `--with-benchmark`, also one of each Watch scene and ray tracing place) |
 | `--with-benchmark` | With `--capture`: run the benchmark first |
 | `--gpu <n>` | Start on adapter *n* (0 = first) |
 | `--include-software` | Also list the WARP software adapter |

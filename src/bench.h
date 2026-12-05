@@ -44,5 +44,7 @@ int PeakPercent(const BenchResult& r);
 
 // Formats GFLOP/s as "6.45 TFLOPS" style value + unit.
 void FormatFlops(double flopsPerSecond, std::string& value, std::string& unit);
+// "25.8" + "TOPS" (integer operations per second).
+void FormatOps(double opsPerSecond, std::string& value, std::string& unit);
 
 } // namespace ss

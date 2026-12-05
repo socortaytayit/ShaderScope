@@ -14,43 +14,20 @@
 #include <numbers>
 #include <vector>
 
+#include "dxc.h"
 #include "scenes.h"
 
 namespace ss::watch {
 namespace {
 
-// The few DXC interfaces needed, declared here (same layout as dxcapi.h).
-struct DxcSource {
-    LPCVOID ptr;
-    SIZE_T size;
-    UINT encoding;
-};
-struct IDxcBlobLite : public IUnknown {
-    virtual LPVOID STDMETHODCALLTYPE GetBufferPointer() = 0;
-    virtual SIZE_T STDMETHODCALLTYPE GetBufferSize() = 0;
-};
-struct IDxcResultLite : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE GetStatus(HRESULT* status) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetResult(IDxcBlobLite** result) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetErrorBuffer(IDxcBlobLite** errors) = 0;
-};
-struct IDxcCompiler3Lite : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE Compile(const DxcSource* source, LPCWSTR* args, UINT32 argCount,
-                                              IUnknown* includeHandler, REFIID riid, LPVOID* result) = 0;
-};
-using DxcCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, REFIID, LPVOID*);
-constexpr CLSID kCLSID_DxcCompiler = {0x73e22d93, 0xe6ce, 0x47f3, {0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0}};
-constexpr IID kIID_IDxcCompiler3 = {0x228b4687, 0x5a6a, 0x4730, {0x90, 0x0c, 0x97, 0x02, 0xb2, 0x20, 0x3f, 0x54}};
-constexpr IID kIID_IDxcResult = {0x58346cda, 0xdde7, 0x4497, {0x94, 0x61, 0x6f, 0x87, 0xaf, 0x5e, 0x06, 0x59}};
-
 const char* kRayShader = R"(
-struct Sphere { float3 c; float r; int mat; float3 col; };
+struct Obj { float3 p; int kind; float3 s; int mat; float3 col; float pad; };
 cbuffer C : register(b0) {
     float4 eye; float4 fwd; float4 right; float4 up; float4 sun;
     uint W; uint H; uint bounces; float time;
 };
 RaytracingAccelerationStructure scene : register(t0);
-StructuredBuffer<Sphere> spheres : register(t1);
+StructuredBuffer<Obj> objs : register(t1);
 RWStructuredBuffer<uint> outPix : register(u0);
 
 float3 Sky(float3 d) {
@@ -93,44 +70,54 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 g : SV_
             float t; uint inst;
             ++rays;
             if (!Trace(o, d, t, inst)) { col += through * Sky(d); break; }
+            Obj ob = objs[inst];
             float3 p = o + d * t;
-            float3 n, albedo;
-            int mat;
-            if (inst == 0) {
+            float3 n, albedo = ob.col;
+            int mat = ob.mat;
+            if (ob.kind == 0) {
                 n = float3(0, 1, 0);
                 float c = (int(floor(p.x)) + int(floor(p.z))) & 1;
-                albedo = lerp(float3(0.82, 0.82, 0.80), float3(0.16, 0.17, 0.20), c);
-                mat = 0;
-            } else {
+                albedo = lerp(ob.col, ob.col * 0.2, c);
+            } else if (ob.kind == 1) {
                 // The mesh only approximates the sphere: move the hit onto the exact surface so
                 // bounced rays cannot hit their own sphere again.
-                Sphere s = spheres[inst - 1];
-                float3 oc = o - s.c;
-                float bq = dot(oc, d), cq = dot(oc, oc) - s.r * s.r, disc = bq * bq - cq;
+                float3 oc = o - ob.p;
+                float r2 = ob.s.x * ob.s.x;
+                float bq = dot(oc, d), cq = dot(oc, oc) - r2, disc = bq * bq - cq;
                 if (disc > 0) {
                     float sq = sqrt(disc), t0 = -bq - sq, t1 = -bq + sq;
                     float te = abs(t0 - t) < abs(t1 - t) ? t0 : t1;
                     if (te > 0) p = o + d * te;
                 }
-                n = normalize(p - s.c);
-                p = s.c + n * s.r;
-                albedo = s.col;
-                mat = s.mat;
+                n = normalize(p - ob.p);
+                p = ob.p + n * ob.s.x;
+            } else {
+                float3 l = (p - ob.p) / ob.s;
+                float3 a = abs(l);
+                n = a.x > a.y && a.x > a.z ? float3(sign(l.x), 0, 0) : (a.y > a.z ? float3(0, sign(l.y), 0) : float3(0, 0, sign(l.z)));
+                // Windows on painted buildings: dark glossy panes in a grid.
+                if (mat == 0 && abs(n.y) < 0.5 && ob.s.y > 0.7) {
+                    float u = abs(n.x) > 0.5 ? p.z : p.x;
+                    if (frac(u * 2.2) > 0.32 && frac(p.y * 2.0) > 0.38 && p.y > 0.3) {
+                        mat = 4;
+                        albedo = float3(0.30, 0.38, 0.50);
+                    }
+                }
             }
             bool inside = dot(d, n) > 0;
             float3 nn = inside ? -n : n;
-            if (mat == 0) {
+            if (mat == 0 || mat == 4) {
                 ++rays;
                 float lit = Blocked(p + nn * 2e-3, sun.xyz) ? 0 : saturate(dot(nn, sun.xyz));
                 float3 ambient = lerp(float3(0.30, 0.29, 0.28), float3(0.45, 0.55, 0.75), nn.y * 0.5 + 0.5);
                 float3 direct = albedo * (lit * float3(1.0, 0.93, 0.82) * 1.15 + ambient * 0.35);
-                float refl = inst == 0 ? 0.22 : 0.06;
+                float refl = mat == 4 ? 0.5 : (ob.kind == 0 ? 0.22 : 0.06);
                 col += through * direct * (1 - refl);
-                through *= refl;
+                through *= mat == 4 ? refl * lerp(float3(1, 1, 1), albedo, 0.4) : refl;
                 d = reflect(d, nn);
                 o = p + nn * 2e-3;
             } else if (mat == 1 || mat == 3) {
-                through *= mat == 3 ? float3(1.0, 0.78, 0.36) : float3(0.92, 0.93, 0.95);
+                through *= mat == 3 ? float3(1.0, 0.78, 0.36) : albedo;
                 d = reflect(d, nn);
                 o = p + nn * 2e-3;
             } else {
@@ -143,9 +130,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 g : SV_
                     o = p + nn * 2e-3;
                 } else {
                     col += through * fres * Sky(reflect(d, nn));
-                    through *= (1 - fres) * float3(0.96, 0.99, 1.0);
+                    through *= (1 - fres) * lerp(float3(1, 1, 1), albedo, 0.3);
                     d = r;
-                    o = p - nn * 6e-3;   // below the mesh facets, which sit just inside the sphere
+                    o = p - nn * 6e-3;   // below the mesh facets, which sit just inside a sphere
                 }
             }
             if (max(through.x, max(through.y, through.z)) < 0.02) break;
@@ -173,33 +160,14 @@ struct Constants {
     float time;
 };
 
-struct GpuSphere {
-    float c[3];
-    float r;
+struct GpuObject {
+    float p[3];
+    int kind;
+    float s[3];
     int mat;
     float col[3];
+    float pad;
 };
-
-// DLL kept loaded until everything that came from it is released (first member).
-struct Dll {
-    HMODULE h = nullptr;
-    Dll() = default;
-    Dll(const Dll&) = delete;
-    Dll& operator=(const Dll&) = delete;
-    ~Dll() {
-        if (h != nullptr) {
-            FreeLibrary(h);
-        }
-    }
-};
-
-std::wstring ExeFolder() {
-    wchar_t path[MAX_PATH * 2] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    std::wstring p(path, n);
-    const auto slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash + 1);
-}
 
 class RayTracingScene final : public Scene {
 public:
@@ -230,7 +198,12 @@ public:
 
     bool Unsupported() const override { return unsupported_; }
 
-    void Update(double dt) override { time_ += dt; }
+    void Update(double dt) override {
+        time_ += dt;
+        if (!dragging_) {
+            orbit_ += dt * 0.06;
+        }
+    }
 
     void Draw(const Frame& f) override {
         auto* ctx = gpu_.ctx;
@@ -274,7 +247,7 @@ public:
     void Describe(Hud& h) override {
         h.title = "Ray tracing";
         h.subtitle = "DirectX Raytracing 1.1 \xC2\xB7 inline ray queries";
-        h.keys = "drag  orbit     wheel  zoom     B  bounces     Space  pause     R  reset camera";
+        h.keys = "P  next place     B  bounces     drag  orbit     wheel  zoom     Space  pause     R  reset camera";
         if (unsupported_) {
             h.error = reason_;
             return;
@@ -283,19 +256,32 @@ public:
         std::snprintf(buf, sizeof buf, "%u\xC3\x97%u   \xC2\xB7   up to %u bounces   \xC2\xB7   %.0f M rays/s   \xC2\xB7   %.2f rays per pixel",
                       w_, h_, bounces_, raysPerSecond_ / 1e6, raysPerPixel_);
         h.work = buf;
-        h.detail = "Mirror, glass, gold and paint   \xC2\xB7   scene rebuilt every frame   \xC2\xB7   shadows, reflections, refraction";
+        const scenes::RtPlace& pl = scenes::RtPlaceAt(place_);
+        std::snprintf(buf, sizeof buf, "Place %d of %d: %s, %s   \xC2\xB7   %s objects", place_ + 1,
+                      scenes::RtPlaceCount(), pl.name, pl.about, Thousands(count_).c_str());
+        h.detail = buf;
         h.gpuMs = gpuMs_;
     }
 
     void Key(WPARAM k) override {
         if (k == 'B') {
-            bounces_ = bounces_ >= 8 ? 1 : bounces_ + 1;
+            bounces_ = bounces_ >= 16 ? 1 : (bounces_ >= 8 ? bounces_ + 4 : bounces_ + 1);
+        } else if (k == 'P') {
+            SetVariant(place_ + 1);
         }
     }
     void Reset() override {
+        const scenes::RtPlace& pl = scenes::RtPlaceAt(place_);
         yaw_ = 0.6f;
-        pitch_ = 0.32f;
-        distance_ = 9.0f;
+        orbit_ = 0;
+        pitch_ = pl.pitch;
+        distance_ = pl.distance;
+        bounces_ = pl.bounces;
+    }
+    int Variants() const override { return scenes::RtPlaceCount(); }
+    void SetVariant(int v) override {
+        place_ = ((v % scenes::RtPlaceCount()) + scenes::RtPlaceCount()) % scenes::RtPlaceCount();
+        Reset();
     }
     void MouseDown(float x, float y, bool) override {
         dragging_ = true;
@@ -307,23 +293,20 @@ public:
             return;
         }
         yaw_ -= (x - dragX_) * 0.005f;
-        pitch_ = std::clamp(pitch_ + (y - dragY_) * 0.004f, 0.05f, 1.3f);
+        pitch_ = std::clamp(pitch_ + (y - dragY_) * 0.004f, -0.2f, 1.4f);
         dragX_ = x;
         dragY_ = y;
     }
     void MouseUp() override { dragging_ = false; }
-    void Wheel(int d) override { distance_ = std::clamp(distance_ * (d > 0 ? 0.9f : 1.1f), 4.0f, 20.0f); }
+    void Wheel(int d) override {
+        const float base = scenes::RtPlaceAt(place_).distance;
+        distance_ = std::clamp(distance_ * (d > 0 ? 0.9f : 1.1f), base * 0.35f, base * 2.5f);
+    }
     void Prepare() override { time_ = 2.4; }
 
 private:
     bool Setup(std::string& why) {
-        dxc_.h = LoadLibraryExW((ExeFolder() + L"dxcompiler.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        const auto create = dxc_.h == nullptr
-                                ? nullptr
-                                : reinterpret_cast<DxcCreateInstanceFn>(
-                                      reinterpret_cast<void*>(GetProcAddress(dxc_.h, "DxcCreateInstance")));
-        if (create == nullptr || FAILED(create(kCLSID_DxcCompiler, kIID_IDxcCompiler3, compiler_.PutVoid()))) {
-            why = "The shader compiler (dxcompiler.dll) is missing";
+        if (!dxc_.Load(why)) {
             return false;
         }
         if (FAILED(D3D12CreateDevice(gpu_.adapter->adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_ID3D12Device5,
@@ -364,33 +347,10 @@ private:
         return Pipeline(why) && Geometry(why);
     }
 
-#if defined(__GNUC__) && !defined(__clang__)
-// GCC reports a false "<anonymous> is used uninitialized" for the call through the
-// hand-declared DXC interface; every argument below is initialised.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wuninitialized"
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-#endif
     bool Pipeline(std::string& why) {
-        const DxcSource src{kRayShader, std::strlen(kRayShader), 65001 /* UTF-8 */};
-        LPCWSTR args[] = {L"-T", L"cs_6_5", L"-E", L"main", L"-O3"};
-        ComPtr<IDxcResultLite> result;
-        HRESULT status = E_FAIL;
-        const IID resultIid = kIID_IDxcResult;
-        void** out = result.PutVoid();
-        if (FAILED(compiler_->Compile(&src, args, static_cast<UINT32>(std::size(args)), nullptr, resultIid, out)) ||
-            FAILED(result->GetStatus(&status)) || FAILED(status)) {
-            why = "The ray tracing shader did not compile";
-            ComPtr<IDxcBlobLite> errors;
-            if (result && SUCCEEDED(result->GetErrorBuffer(errors.Put())) && errors && errors->GetBufferSize() > 0) {
-                why += ": " + std::string(static_cast<const char*>(errors->GetBufferPointer()),
-                                          std::min<SIZE_T>(errors->GetBufferSize(), 600));
-            }
-            return false;
-        }
-        ComPtr<IDxcBlobLite> code;
-        if (FAILED(result->GetResult(code.Put())) || !code) {
-            why = "The ray tracing shader did not compile";
+        std::vector<std::uint8_t> code;
+        if (!dxc_.Compile(kRayShader, L"cs_6_5", L"main", code, why)) {
+            why = "The ray tracing shader did not compile: " + why;
             return false;
         }
         D3D12_ROOT_PARAMETER params[4]{};
@@ -414,16 +374,13 @@ private:
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = root_.Get();
-        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        pd.CS = {code.data(), code.size()};
         if (FAILED(dev_->CreateComputePipelineState(&pd, IID_ID3D12PipelineState, pso_.PutVoid()))) {
             why = "Ray tracing pipeline failed";
             return false;
         }
         return true;
     }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
     ComPtr<ID3D12Resource> Buffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
                                   bool uav = false) {
@@ -530,8 +487,11 @@ private:
     }
 
     bool Geometry(std::string& why) {
-        std::vector<float> sv, fv = {-60, 0, -60, 60, 0, -60, 60, 0, 60, -60, 0, 60};
+        std::vector<float> sv, fv = {-120, 0, -120, 120, 0, -120, 120, 0, 120, -120, 0, 120};
         std::vector<std::uint32_t> si, fi = {0, 2, 1, 0, 3, 2};
+        const std::vector<float> bv = {-1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1};
+        const std::vector<std::uint32_t> bi = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                               3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5};
         scenes::Icosphere(3, sv, si);
         std::vector<ComPtr<ID3D12Resource>> keep;
         if (FAILED(alloc_->Reset()) || FAILED(list_->Reset(alloc_.Get(), nullptr))) {
@@ -540,16 +500,16 @@ private:
         }
         sphereBlas_ = Blas(sv, si, keep);
         floorBlas_ = Blas(fv, fi, keep);
-        if (!sphereBlas_ || !floorBlas_ || !SubmitAndWait()) {
+        boxBlas_ = Blas(bv, bi, keep);
+        if (!sphereBlas_ || !floorBlas_ || !boxBlas_ || !SubmitAndWait()) {
             why = "Building the acceleration structures failed";
             return false;
         }
         // Per-frame data: instances, spheres and constants (upload heap, mapped).
-        sphereCount_ = static_cast<UINT>(scenes::RtSpheres(0).size());
-        const UINT instances = sphereCount_ + 1;
+        const UINT instances = scenes::kRtMaxObjects;
         instanceBuf_ = Buffer(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * instances, D3D12_HEAP_TYPE_UPLOAD,
                               D3D12_RESOURCE_STATE_GENERIC_READ);
-        sphereBuf_ = Buffer(sizeof(GpuSphere) * sphereCount_, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        objectBuf_ = Buffer(sizeof(GpuObject) * instances, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         constBuf_ = Buffer(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
         in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -563,7 +523,7 @@ private:
         tlasScratch_ =
             Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
         tsReadback_ = Buffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-        if (!instanceBuf_ || !sphereBuf_ || !constBuf_ || !tlas_ || !tlasScratch_ || !tsReadback_) {
+        if (!instanceBuf_ || !objectBuf_ || !constBuf_ || !tlas_ || !tlasScratch_ || !tsReadback_) {
             why = "Not enough GPU memory for ray tracing";
             return false;
         }
@@ -595,45 +555,51 @@ private:
 
     bool Render() {
         // Scene data for this moment.
-        const std::vector<scenes::RtSphere> spheres = scenes::RtSpheres(time_);
+        std::vector<scenes::RtObject> objects = scenes::RtObjects(place_, time_);
+        if (objects.size() > scenes::kRtMaxObjects) {
+            objects.resize(scenes::kRtMaxObjects);
+        }
+        count_ = static_cast<UINT>(objects.size());
         void* p = nullptr;
         const D3D12_RANGE none{0, 0};
         if (FAILED(instanceBuf_->Map(0, &none, &p))) {
             return false;
         }
         auto* inst = static_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(p);
-        std::memset(inst, 0, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * (sphereCount_ + 1));
-        inst[0].Transform[0][0] = inst[0].Transform[1][1] = inst[0].Transform[2][2] = 1;
-        inst[0].InstanceID = 0;
-        inst[0].InstanceMask = 0xFF;
-        inst[0].AccelerationStructure = floorBlas_->GetGPUVirtualAddress();
-        for (UINT i = 0; i < sphereCount_; ++i) {
-            const scenes::RtSphere& s = spheres[i];
-            D3D12_RAYTRACING_INSTANCE_DESC& d = inst[i + 1];
-            d.Transform[0][0] = d.Transform[1][1] = d.Transform[2][2] = s.radius;
-            d.Transform[0][3] = s.x;
-            d.Transform[1][3] = s.y;
-            d.Transform[2][3] = s.z;
-            d.InstanceID = i + 1;
+        std::memset(inst, 0, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * count_);
+        for (UINT i = 0; i < count_; ++i) {
+            const scenes::RtObject& o = objects[i];
+            D3D12_RAYTRACING_INSTANCE_DESC& d = inst[i];
+            const bool floor = o.kind == 0;
+            d.Transform[0][0] = floor ? 1.0f : o.sx;
+            d.Transform[1][1] = floor ? 1.0f : o.sy;
+            d.Transform[2][2] = floor ? 1.0f : o.sz;
+            d.Transform[0][3] = o.x;
+            d.Transform[1][3] = o.y;
+            d.Transform[2][3] = o.z;
+            d.InstanceID = i;
             d.InstanceMask = 0xFF;
-            d.AccelerationStructure = sphereBlas_->GetGPUVirtualAddress();
+            d.AccelerationStructure =
+                (floor ? floorBlas_ : o.kind == 1 ? sphereBlas_ : boxBlas_)->GetGPUVirtualAddress();
         }
         instanceBuf_->Unmap(0, nullptr);
-        if (FAILED(sphereBuf_->Map(0, &none, &p))) {
+        if (FAILED(objectBuf_->Map(0, &none, &p))) {
             return false;
         }
-        auto* gs = static_cast<GpuSphere*>(p);
-        for (UINT i = 0; i < sphereCount_; ++i) {
-            const scenes::RtSphere& s = spheres[i];
-            gs[i] = GpuSphere{{s.x, s.y, s.z}, s.radius, s.material, {s.r, s.g, s.b}};
+        auto* go = static_cast<GpuObject*>(p);
+        for (UINT i = 0; i < count_; ++i) {
+            const scenes::RtObject& o = objects[i];
+            go[i] = GpuObject{{o.x, o.y, o.z}, o.kind, {o.sx, o.sy, o.sz}, o.material, {o.r, o.g, o.b}, 0.0f};
         }
-        sphereBuf_->Unmap(0, nullptr);
+        objectBuf_->Unmap(0, nullptr);
 
         // Camera orbiting the centre; right/up scaled by the field of view.
-        const float yaw = yaw_ + (dragging_ ? 0.0f : static_cast<float>(time_ * 0.06));
-        const float eye[3] = {distance_ * std::sin(yaw) * std::cos(pitch_), 1.0f + distance_ * std::sin(pitch_),
-                              distance_ * std::cos(yaw) * std::cos(pitch_)};
-        float fwd[3] = {-eye[0], 1.0f - eye[1], -eye[2]};
+        const scenes::RtPlace& pl = scenes::RtPlaceAt(place_);
+        const float yaw = yaw_ + static_cast<float>(orbit_);
+        const float eye[3] = {pl.target[0] + distance_ * std::sin(yaw) * std::cos(pitch_),
+                              pl.target[1] + distance_ * std::sin(pitch_),
+                              pl.target[2] + distance_ * std::cos(yaw) * std::cos(pitch_)};
+        float fwd[3] = {pl.target[0] - eye[0], pl.target[1] - eye[1], pl.target[2] - eye[2]};
         const float fl = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
         for (float& c : fwd) {
             c /= fl;
@@ -645,12 +611,11 @@ private:
         const float up[3] = {right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
                              right[0] * fwd[1] - right[1] * fwd[0]};
         const float ty = std::tan(0.42f), tx = ty * static_cast<float>(w_) / static_cast<float>(h_);
-        const float sl = std::sqrt(0.5f * 0.5f + 0.8f * 0.8f + 0.3f * 0.3f);
         Constants k{{eye[0], eye[1], eye[2], 0},
                     {fwd[0], fwd[1], fwd[2], 0},
                     {right[0] * tx, right[1] * tx, right[2] * tx, 0},
                     {up[0] * ty, up[1] * ty, up[2] * ty, 0},
-                    {0.5f / sl, 0.8f / sl, 0.3f / sl, 0},
+                    {pl.sun[0], pl.sun[1], pl.sun[2], 0},
                     w_,
                     h_,
                     bounces_,
@@ -667,7 +632,7 @@ private:
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bd{};
         bd.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         bd.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
-        bd.Inputs.NumDescs = sphereCount_ + 1;
+        bd.Inputs.NumDescs = count_;
         bd.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         bd.Inputs.InstanceDescs = instanceBuf_->GetGPUVirtualAddress();
         bd.DestAccelerationStructureData = tlas_->GetGPUVirtualAddress();
@@ -678,7 +643,7 @@ private:
         list_->SetPipelineState(pso_.Get());
         list_->SetComputeRootConstantBufferView(0, constBuf_->GetGPUVirtualAddress());
         list_->SetComputeRootShaderResourceView(1, tlas_->GetGPUVirtualAddress());
-        list_->SetComputeRootShaderResourceView(2, sphereBuf_->GetGPUVirtualAddress());
+        list_->SetComputeRootShaderResourceView(2, objectBuf_->GetGPUVirtualAddress());
         list_->SetComputeRootUnorderedAccessView(3, out_->GetGPUVirtualAddress());
         list_->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         list_->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1);
@@ -717,9 +682,8 @@ private:
         return true;
     }
 
-    Dll dxc_; // first member: unloaded last
+    Dxc dxc_; // first member: the compiler DLL is unloaded last
     Gpu gpu_;
-    ComPtr<IDxcCompiler3Lite> compiler_;
     ComPtr<ID3D12Device5> dev_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12CommandAllocator> alloc_;
@@ -728,7 +692,7 @@ private:
     ComPtr<ID3D12QueryHeap> queries_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12PipelineState> pso_;
-    ComPtr<ID3D12Resource> sphereBlas_, floorBlas_, tlas_, tlasScratch_, instanceBuf_, sphereBuf_, constBuf_, out_,
+    ComPtr<ID3D12Resource> sphereBlas_, floorBlas_, boxBlas_, tlas_, tlasScratch_, instanceBuf_, objectBuf_, constBuf_, out_,
         readback_, tsReadback_;
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> ps_;
@@ -737,7 +701,9 @@ private:
     ComPtr<ID3D11ShaderResourceView> imageSrv_;
     HANDLE event_ = nullptr;
     UINT64 fenceValue_ = 0, tickHz_ = 1;
-    UINT w_ = 0, h_ = 0, groups_ = 0, sphereCount_ = 0, bounces_ = 4;
+    UINT w_ = 0, h_ = 0, groups_ = 0, count_ = 0, bounces_ = 4;
+    int place_ = 0;
+    double orbit_ = 0;
     double time_ = 0, gpuMs_ = 0, raysPerSecond_ = 0, raysPerPixel_ = 0;
     float yaw_ = 0.6f, pitch_ = 0.32f, distance_ = 9.0f;
     bool dragging_ = false;

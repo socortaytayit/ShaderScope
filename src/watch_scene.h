@@ -77,6 +77,15 @@ public:
     virtual void Wheel(int) {}
     // For --capture: advance to a representative state (blocking).
     virtual void Prepare() {}
+    // Scenes that take a file from the user (AI learns: a picture to learn).
+    virtual bool AcceptsFiles() const { return false; }
+    virtual bool OpenFile(const std::wstring&, std::string& why) {
+        why = "This scene does not open files";
+        return false;
+    }
+    // Scenes with several set-ups (ray tracing places); --capture saves each one.
+    virtual int Variants() const { return 1; }
+    virtual void SetVariant(int) {}
     // Ray tracing reports a GPU without the feature as "unsupported", not as a failure.
     virtual bool Unsupported() const { return false; }
 };
@@ -86,6 +95,7 @@ std::unique_ptr<Scene> MakeWaterScene();
 std::unique_ptr<Scene> MakeSandScene();
 std::unique_ptr<Scene> MakeRayTracingScene();
 std::unique_ptr<Scene> MakeClothScene();
+std::unique_ptr<Scene> MakeInt8Scene();
 
 // ---- Shared Direct3D 11 helpers ------------------------------------------------------
 // Full-screen triangle: vertex shader "vsfull" with TEXCOORD0 uv (0,0 top-left).

@@ -4,6 +4,8 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <commdlg.h>
+#include <shellapi.h>
 #include <d2d1.h>
 #include <d3d11.h>
 #include <d3d12.h>
@@ -840,6 +842,9 @@ public:
             case WatchScene::RayTracing:
                 s = watch::MakeRayTracingScene();
                 break;
+            case WatchScene::Int8:
+                s = watch::MakeInt8Scene();
+                break;
             default:
                 s = watch::MakeClothScene();
                 break;
@@ -861,6 +866,37 @@ public:
             ctx_->ClearState();
         }
         return extra_[i].get();
+    }
+
+    // Capture: picks a set-up of the current extra scene.
+    void SetExtraVariant(int v) {
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->SetVariant(v);
+        }
+    }
+
+    // A picture for "AI learns": from the Open dialog (O) or dropped on the window.
+    void OpenPicture(const std::wstring& path) {
+        scene_ = WatchScene::Learn;
+        watch::Scene* s = Extra();
+        std::string why;
+        if (s == nullptr || !s->OpenFile(path, why)) {
+            MessageBoxW(wnd_, Widen(why.empty() ? ExtraError() : why).c_str(), L"ShaderScope Watch", MB_ICONWARNING);
+        }
+    }
+    void ChoosePicture() {
+        wchar_t file[MAX_PATH * 2] = {};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof ofn;
+        ofn.hwndOwner = wnd_;
+        ofn.lpstrFilter = L"Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.jxr\0All files\0*.*\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = static_cast<DWORD>(std::size(file));
+        ofn.lpstrTitle = L"Choose a picture for the network to learn";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            OpenPicture(file);
+        }
     }
 
     // Capture: brings the current extra scene to a representative state.
@@ -965,6 +1001,8 @@ public:
         if (watch::Scene* s = Extra(); s != nullptr) {
             if (key == VK_SPACE) {
                 paused_ = !paused_;
+            } else if (key == 'O' && s->AcceptsFiles()) {
+                ChoosePicture();
             } else if (key == 'R') {
                 s->Reset();
             } else {
@@ -1592,6 +1630,7 @@ private:
                           : scene_ == WatchScene::Water ? "Water"
                           : scene_ == WatchScene::Sand  ? "Sand"
                           : scene_ == WatchScene::RayTracing ? "Ray tracing"
+                          : scene_ == WatchScene::Int8       ? "INT8"
                                                               : "Cloth";
                 h.error = ExtraError();
             }
@@ -1626,7 +1665,7 @@ private:
         // Scene pills, sized to their labels.
         static const char* const kPillLabels[kWatchSceneCount] = {"1  Galaxy", "2  Neural art", "3  AI learns",
                                                                   "4  Water",  "5  Sand",       "6  Ray tracing",
-                                                                  "7  Cloth"};
+                                                                  "7  Cloth",  "8  INT8"};
         float pillW[kWatchSceneCount];
         float rowW = 0;
         for (int i = 0; i < kWatchSceneCount; ++i) {
@@ -1667,7 +1706,7 @@ private:
             ly += lh;
         }
         // Key help along the bottom.
-        const std::string help = "1 \xE2\x80\x93 7  scene     " + keys + "     F11  full screen     Esc  close";
+        const std::string help = "1 \xE2\x80\x93 8  scene     " + keys + "     F11  full screen     Esc  close";
         const float helpW = std::min(wDip - 16, x + TextWidth(help, fSmall_.Get()) + 30.0f);
         Round({x, hDip - 40, helpW, hDip - 14}, 10.0f, panel, true);
         Text(help, fSmall_.Get(), {x + 14, hDip - 35, wDip - 16, hDip - 16}, muted);
@@ -1826,6 +1865,16 @@ LRESULT CALLBACK WatchProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             v->Key(wp);
         }
         return 0;
+    case WM_DROPFILES: {
+        const auto drop = reinterpret_cast<HDROP>(wp);
+        wchar_t file[MAX_PATH * 2] = {};
+        const UINT n = DragQueryFileW(drop, 0, file, static_cast<UINT>(std::size(file)));
+        DragFinish(drop);
+        if (v != nullptr && n > 0) {
+            v->OpenPicture(file);
+        }
+        return 0;
+    }
     case WM_WATCH_SCENE:
         if (v != nullptr) {
             v->SetScene(static_cast<WatchScene>(wp));
@@ -1864,7 +1913,8 @@ LRESULT CALLBACK WatchProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void WatchThread(AdapterInfo adapter, WatchScene scene) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // Single-threaded apartment: the Open dialog and drag and drop need it.
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof wc;
@@ -1915,6 +1965,7 @@ void WatchThread(AdapterInfo adapter, WatchScene scene) {
         state.viewer = &viewer;
         SetWindowLongPtrW(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         g_wnd = wnd;
+        DragAcceptFiles(wnd, TRUE); // drop a picture for "AI learns"
         ShowWindow(wnd, SW_SHOWNORMAL);
         SetForegroundWindow(wnd);
         auto last = std::chrono::steady_clock::now();
@@ -1986,7 +2037,10 @@ void CloseWatch() {
     }
 }
 
-bool CaptureWatch(const AdapterInfo& adapter, WatchScene scene, const std::wstring& pngPath, std::string& why) {
+int WatchVariants(WatchScene scene) { return scene == WatchScene::RayTracing ? scenes::RtPlaceCount() : 1; }
+
+bool CaptureWatch(const AdapterInfo& adapter, WatchScene scene, const std::wstring& pngPath, std::string& why,
+                  int variant) {
     Viewer viewer;
     if (!viewer.Init(adapter, nullptr, kCaptureW, kCaptureH, why)) {
         return false;
@@ -2005,6 +2059,7 @@ bool CaptureWatch(const AdapterInfo& adapter, WatchScene scene, const std::wstri
         }
     } else {
         viewer.Frame(0); // creates the scene
+        viewer.SetExtraVariant(variant);
         viewer.PrepareExtra();
         viewer.Frame(0);
     }
