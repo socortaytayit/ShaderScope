@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ShaderScope VERSION 1.3.0 LANGUAGES CXX)
+project(ShaderScope VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,9 +43,18 @@ FetchContent_Declare(directml
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     DOWNLOAD_NAME directml.zip
 )
-FetchContent_MakeAvailable(agility_sdk directml)
+# DirectX Shader Compiler 1.10 (compiles the ray tracing scene's Shader Model 6.5 shader at
+# run time): dxcompiler.dll + dxil.dll from nuget.org.
+FetchContent_Declare(dxc
+    URL https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.10.2611.19/microsoft.direct3d.dxc.1.10.2611.19.nupkg
+    URL_HASH SHA256=df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    DOWNLOAD_NAME dxc.zip
+)
+FetchContent_MakeAvailable(agility_sdk directml dxc)
 set(AGILITY_DIR ${agility_sdk_SOURCE_DIR}/build/native)
 set(DIRECTML_DIR ${directml_SOURCE_DIR})
+set(DXC_DIR ${dxc_SOURCE_DIR})
 
 add_executable(ShaderScope WIN32
     src/main.cpp
@@ -56,6 +65,12 @@ add_executable(ShaderScope WIN32
     src/format.cpp
     src/scenes.cpp
     src/watch.cpp
+    src/watch_scene.cpp
+    src/scene_learn.cpp
+    src/scene_water.cpp
+    src/scene_sand.cpp
+    src/scene_raytrace.cpp
+    src/scene_cloth.cpp
     src/guids.cpp
     res/shaderscope.rc
 )
@@ -84,7 +99,10 @@ add_custom_command(TARGET ShaderScope POST_BUILD
             ${AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll
             $<TARGET_FILE_DIR:ShaderScope>/D3D12/
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${DIRECTML_DIR}/bin/x64-win/DirectML.dll $<TARGET_FILE_DIR:ShaderScope>/
+            ${DIRECTML_DIR}/bin/x64-win/DirectML.dll
+            ${DXC_DIR}/build/native/bin/x64/dxcompiler.dll
+            ${DXC_DIR}/build/native/bin/x64/dxil.dll
+            $<TARGET_FILE_DIR:ShaderScope>/
 )
 
 install(TARGETS ShaderScope RUNTIME DESTINATION .)
@@ -92,4 +110,8 @@ install(FILES ${AGILITY_DIR}/bin/x64/D3D12Core.dll ${AGILITY_DIR}/bin/x64/d3d12S
         DESTINATION D3D12)
 install(FILES ${DIRECTML_DIR}/bin/x64-win/DirectML.dll DESTINATION .)
 install(FILES ${DIRECTML_DIR}/LICENSE.txt DESTINATION . RENAME DirectML-LICENSE.txt)
+install(FILES ${DXC_DIR}/build/native/bin/x64/dxcompiler.dll ${DXC_DIR}/build/native/bin/x64/dxil.dll DESTINATION .)
+install(FILES ${DXC_DIR}/LICENSE-MS.txt DESTINATION . RENAME DXC-LICENSE-MS.txt)
+install(FILES ${DXC_DIR}/LICENSE-LLVM.txt DESTINATION . RENAME DXC-LICENSE-LLVM.txt)
+install(FILES ${DXC_DIR}/LICENCE-MIT.txt DESTINATION . RENAME DXC-LICENSE-MIT.txt)
 install(FILES README.md LICENSE DESTINATION .)

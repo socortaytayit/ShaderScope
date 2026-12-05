@@ -40,6 +40,7 @@
 #include "format.h"
 #include "nvml.h"
 #include "scenes.h"
+#include "watch_scene.h"
 
 namespace ss {
 namespace {
@@ -683,6 +684,44 @@ struct Pill {
     WatchScene scene;
 };
 
+D2D1_COLOR_F Rgb(std::uint32_t rgb, float alpha) {
+    return {static_cast<float>((rgb >> 16) & 0xFF) / 255.0f, static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+            static_cast<float>(rgb & 0xFF) / 255.0f, alpha};
+}
+
+// Lets a scene draw labels, frames and charts on the HUD layer.
+class HudOverlay final : public watch::Overlay {
+public:
+    HudOverlay(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, IDWriteTextFormat* font, float w, float h)
+        : rt_(rt), brush_(brush), font_(font), w_(w), h_(h) {}
+    float Width() const override { return w_; }
+    float Height() const override { return h_; }
+    void Line(float x0, float y0, float x1, float y1, std::uint32_t rgb, float alpha, float width) override {
+        brush_->SetColor(Rgb(rgb, alpha));
+        rt_->DrawLine({x0, y0}, {x1, y1}, brush_, width);
+    }
+    void Box(float l, float t, float r, float b, std::uint32_t rgb, float alpha, bool fill, float radius) override {
+        brush_->SetColor(Rgb(rgb, alpha));
+        const D2D1_ROUNDED_RECT rr{{l, t, r, b}, radius, radius};
+        if (fill) {
+            rt_->FillRoundedRectangle(rr, brush_);
+        } else {
+            rt_->DrawRoundedRectangle(rr, brush_, 1.5f);
+        }
+    }
+    void Label(const std::string& text, float l, float t, float r, float b, std::uint32_t rgb, float alpha) override {
+        const std::wstring w = Widen(text);
+        brush_->SetColor(Rgb(rgb, alpha));
+        rt_->DrawTextW(w.c_str(), static_cast<UINT32>(w.size()), font_, {l, t, r, b}, brush_);
+    }
+
+private:
+    ID2D1RenderTarget* rt_;
+    ID2D1SolidColorBrush* brush_;
+    IDWriteTextFormat* font_;
+    float w_, h_;
+};
+
 class Viewer {
 public:
     bool Init(const AdapterInfo& adapter, HWND wnd, UINT w, UINT h, std::string& why) {
@@ -764,13 +803,76 @@ public:
                 }
             }
             DrawGalaxy();
-        } else {
+        } else if (scene_ == WatchScene::Neural) {
             ok = DrawNeural(paused_ ? 0.0 : dt);
+        } else if (watch::Scene* s = Extra(); s != nullptr) {
+            s->Update(paused_ ? 0.0 : dt);
+            s->Draw(watch::Frame{backRtv_.Get(), hdrRtv_.Get(), hdrSrv_.Get(), w_, h_, Scale()});
+            ctx_->ClearState();
+        } else {
+            const float c[4] = {0.05f, 0.06f, 0.09f, 1};
+            ctx_->ClearRenderTargetView(backRtv_.Get(), c);
         }
         if (ok) {
             DrawHud();
         }
         return ok;
+    }
+
+    // The scene object of AI learns, Water, Sand, Ray tracing or Cloth (created on first use).
+    watch::Scene* Extra() {
+        const int i = static_cast<int>(scene_) - static_cast<int>(WatchScene::Learn);
+        if (i < 0 || i >= kExtraScenes) {
+            return nullptr;
+        }
+        if (!extra_[i] && extraError_[i].empty()) {
+            std::unique_ptr<watch::Scene> s;
+            switch (scene_) {
+            case WatchScene::Learn:
+                s = watch::MakeLearnScene();
+                break;
+            case WatchScene::Water:
+                s = watch::MakeWaterScene();
+                break;
+            case WatchScene::Sand:
+                s = watch::MakeSandScene();
+                break;
+            case WatchScene::RayTracing:
+                s = watch::MakeRayTracingScene();
+                break;
+            default:
+                s = watch::MakeClothScene();
+                break;
+            }
+            watch::Gpu gpu;
+            gpu.dev = dev_.Get();
+            gpu.ctx = ctx_.Get();
+            gpu.compile = [this](const char* src, const char* entry, const char* target, std::string& why) {
+                return Compile(src, entry, target, why);
+            };
+            gpu.adapter = &adapter_;
+            gpu.software = software_;
+            std::string why;
+            if (s->Init(gpu, why)) {
+                extra_[i] = std::move(s);
+            } else {
+                extraError_[i] = why.empty() ? "This scene could not start" : why;
+            }
+            ctx_->ClearState();
+        }
+        return extra_[i].get();
+    }
+
+    // Capture: brings the current extra scene to a representative state.
+    void PrepareExtra() {
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->Prepare();
+        }
+    }
+    const std::string& ExtraError() {
+        static const std::string none;
+        const int i = static_cast<int>(scene_) - static_cast<int>(WatchScene::Learn);
+        return i >= 0 && i < kExtraScenes ? extraError_[i] : none;
     }
 
     // Simulates `steps` steps without drawing (capture warm-up).
@@ -856,6 +958,20 @@ public:
 
     // ---- Input --------------------------------------------------------------------------
     bool Key(WPARAM key) {
+        if (key >= '1' && key < '1' + kWatchSceneCount) {
+            scene_ = static_cast<WatchScene>(key - '1');
+            return true;
+        }
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            if (key == VK_SPACE) {
+                paused_ = !paused_;
+            } else if (key == 'R') {
+                s->Reset();
+            } else {
+                s->Key(key);
+            }
+            return true;
+        }
         switch (key) {
         case '1':
             scene_ = WatchScene::Galaxy;
@@ -900,7 +1016,7 @@ public:
             return false;
         }
     }
-    void MouseDown(int x, int y) {
+    void MouseDown(int x, int y, bool right) {
         const float dx = static_cast<float>(x) / Scale();
         const float dy = static_cast<float>(y) / Scale();
         for (const Pill& p : pills_) {
@@ -909,11 +1025,22 @@ public:
                 return;
             }
         }
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->MouseDown(static_cast<float>(x), static_cast<float>(y), right);
+            return;
+        }
+        if (right) {
+            return;
+        }
         dragging_ = true;
         dragX_ = x;
         dragY_ = y;
     }
     void MouseMove(int x, int y) {
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->MouseMove(static_cast<float>(x), static_cast<float>(y));
+            return;
+        }
         if (!dragging_) {
             return;
         }
@@ -922,8 +1049,19 @@ public:
         dragX_ = x;
         dragY_ = y;
     }
-    void MouseUp() { dragging_ = false; }
-    void Wheel(int delta) { distance_ = std::clamp(distance_ * (delta > 0 ? 0.9f : 1.1f), 1.5f, 12.0f); }
+    void MouseUp() {
+        dragging_ = false;
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->MouseUp();
+        }
+    }
+    void Wheel(int delta) {
+        if (watch::Scene* s = Extra(); s != nullptr) {
+            s->Wheel(delta);
+            return;
+        }
+        distance_ = std::clamp(distance_ * (delta > 0 ? 0.9f : 1.1f), 1.5f, 12.0f);
+    }
 
 private:
     float Scale() const { return wnd_ != nullptr ? static_cast<float>(GetDpiForWindow(wnd_)) / 96.0f : 1.0f; }
@@ -1397,44 +1535,80 @@ private:
         const float scale = Scale();
         const float wDip = static_cast<float>(w_) / scale;
         const float hDip = static_cast<float>(h_) / scale;
+        watch::Scene* extra = Extra();
 
         std::vector<std::pair<std::string, D2D1_COLOR_F>> lines;
-        char buf[160];
-        const char* per = galaxy ? "step" : "frame";
-        if (fps_ > 0) {
-            std::snprintf(buf, sizeof buf, "%.0f FPS   \xC2\xB7   GPU %.2f ms per %s", fps_, computeMs_, per);
+        std::string title, subtitle, keys;
+        char buf[200];
+        const auto perfLine = [&](double ms, const char* per) {
+            if (fps_ > 0) {
+                std::snprintf(buf, sizeof buf, "%.0f FPS   \xC2\xB7   GPU %.2f ms per %s", fps_, ms, per);
+            } else {
+                std::snprintf(buf, sizeof buf, "GPU %.2f ms per %s", ms, per);
+            }
+            return std::string(buf);
+        };
+        if (galaxy || scene_ == WatchScene::Neural) {
+            std::string perf = perfLine(computeMs_, galaxy ? "step" : "frame");
+            std::string work, what;
+            if (galaxy) {
+                std::string v, u;
+                FormatFlopsLocal(work_ * 20.0, v, u);
+                std::snprintf(buf, sizeof buf, "%s bodies   \xC2\xB7   %.1f G interactions/s   \xC2\xB7   %s %s",
+                              WithThousands(bodies_).c_str(), work_ / 1e9, v.c_str(), u.c_str());
+                work = buf;
+                std::snprintf(buf, sizeof buf, "Simulated time %.1f of %.0f   \xC2\xB7   same gravity kernel as the benchmark",
+                              simTime_, static_cast<double>(scenes::kGalaxyRestartTime));
+                what = buf;
+            } else if (netFailed_) {
+                perf = "Neural network unavailable: " + netError_;
+            } else {
+                std::string v, u;
+                FormatFlopsLocal(work_, v, u);
+                std::snprintf(buf, sizeof buf, "%u\xC3\x97%u px   \xC2\xB7   %.0f GFLOP per frame   \xC2\xB7   %s %s FP16",
+                              netW_, netH_, scenes::CppnFlopsPerFrame(netW_, netH_) / 1e9, v.c_str(), u.c_str());
+                work = buf;
+                what = std::string("8 layers \xC3\x97 128 (tanh) \xC2\xB7 DirectML ") +
+                       (net_ ? net_->Version() : std::string()) + "   \xC2\xB7   palette " +
+                       scenes::PaletteAt(palette_).name + ", network #" + std::to_string(netSeed_ - kNetSeed + 1);
+            }
+            lines.emplace_back(perf, netFailed_ && !galaxy ? amber : white);
+            if (!work.empty()) {
+                lines.emplace_back(work, accent);
+            }
+            if (!what.empty()) {
+                lines.emplace_back(what, muted);
+            }
+            title = galaxy ? "Galaxy collision" : "Neural art";
+            subtitle = galaxy ? "N-body physics \xC2\xB7 Direct3D 11 compute" : "A neural network paints every pixel";
+            keys = galaxy ? "+ / \xE2\x88\x92  bodies     drag  rotate     wheel  zoom     Space  pause     R  restart"
+                          : "P  palette     N  new network     Space  pause     R  restart";
         } else {
-            std::snprintf(buf, sizeof buf, "GPU %.2f ms per %s", computeMs_, per);
-        }
-        std::string perf = buf;
-        std::string work, what;
-        if (galaxy) {
-            std::string v, u;
-            FormatFlopsLocal(work_ * 20.0, v, u);
-            std::snprintf(buf, sizeof buf, "%s bodies   \xC2\xB7   %.1f G interactions/s   \xC2\xB7   %s %s",
-                          WithThousands(bodies_).c_str(), work_ / 1e9, v.c_str(), u.c_str());
-            work = buf;
-            std::snprintf(buf, sizeof buf, "Simulated time %.1f of %.0f   \xC2\xB7   same gravity kernel as the benchmark",
-                          simTime_, static_cast<double>(scenes::kGalaxyRestartTime));
-            what = buf;
-        } else if (netFailed_) {
-            perf = "Neural network unavailable: " + netError_;
-        } else {
-            std::string v, u;
-            FormatFlopsLocal(work_, v, u);
-            std::snprintf(buf, sizeof buf, "%u\xC3\x97%u px   \xC2\xB7   %.0f GFLOP per frame   \xC2\xB7   %s %s FP16",
-                          netW_, netH_, scenes::CppnFlopsPerFrame(netW_, netH_) / 1e9, v.c_str(), u.c_str());
-            work = buf;
-            what = std::string("8 layers \xC3\x97 128 (tanh) \xC2\xB7 DirectML ") +
-                   (net_ ? net_->Version() : std::string()) + "   \xC2\xB7   palette " +
-                   scenes::PaletteAt(palette_).name + ", network #" + std::to_string(netSeed_ - kNetSeed + 1);
-        }
-        lines.emplace_back(perf, white);
-        if (!work.empty()) {
-            lines.emplace_back(work, accent);
-        }
-        if (!what.empty()) {
-            lines.emplace_back(what, muted);
+            watch::Hud h;
+            if (extra != nullptr) {
+                extra->Describe(h);
+            } else {
+                h.title = scene_ == WatchScene::Learn ? "AI learns to draw"
+                          : scene_ == WatchScene::Water ? "Water"
+                          : scene_ == WatchScene::Sand  ? "Sand"
+                          : scene_ == WatchScene::RayTracing ? "Ray tracing"
+                                                              : "Cloth";
+                h.error = ExtraError();
+            }
+            title = h.title;
+            subtitle = h.subtitle;
+            keys = h.keys;
+            if (!h.error.empty()) {
+                lines.emplace_back(h.error, amber);
+            } else {
+                lines.emplace_back(perfLine(h.gpuMs, h.per), white);
+                if (!h.work.empty()) {
+                    lines.emplace_back(h.work, accent);
+                }
+                if (!h.detail.empty()) {
+                    lines.emplace_back(h.detail, muted);
+                }
+            }
         }
         if (haveLive_) {
             std::snprintf(buf, sizeof buf, "%s MHz   \xC2\xB7   %s   \xC2\xB7   %u \xC2\xB0" "C   \xC2\xB7   %u%% load",
@@ -1449,48 +1623,69 @@ private:
             lines.emplace_back("Paused (Space to resume)", amber);
         }
 
-        const float x = 16.0f, y = 16.0f, pw = 540.0f, lh = 19.0f;
+        // Scene pills, sized to their labels.
+        static const char* const kPillLabels[kWatchSceneCount] = {"1  Galaxy", "2  Neural art", "3  AI learns",
+                                                                  "4  Water",  "5  Sand",       "6  Ray tracing",
+                                                                  "7  Cloth"};
+        float pillW[kWatchSceneCount];
+        float rowW = 0;
+        for (int i = 0; i < kWatchSceneCount; ++i) {
+            pillW[i] = TextWidth(kPillLabels[i], fBold_.Get()) + 24.0f;
+            rowW += pillW[i] + 6.0f;
+        }
+        const float x = 16.0f, y = 16.0f, lh = 19.0f;
+        const float pw = std::max(560.0f, rowW + 26.0f);
         const float ph = 14.0f + 24.0f + 8.0f + 26.0f + 10.0f + lh * static_cast<float>(lines.size()) + 10.0f;
         hud_->BeginDraw();
+        if (extra != nullptr) {
+            HudOverlay overlay(hud_.Get(), brush_.Get(), fSmall_.Get(), wDip, hDip);
+            extra->Decorate(overlay);
+        }
         Round({x, y, x + pw, y + ph}, 12.0f, panel, true);
         Round({x, y, x + pw, y + ph}, 12.0f, {1, 1, 1, 0.10f}, false);
-        Text(galaxy ? "Galaxy collision" : "Neural art", fTitle_.Get(), {x + 16, y + 12, x + 300, y + 40}, white);
-        Text(galaxy ? "N-body physics \xC2\xB7 Direct3D 11 compute" : "A neural network paints every pixel",
-             fSmall_.Get(), {x + 190, y + 18, x + pw - 16, y + 36}, muted);
-        // Scene pills.
+        Text(title, fTitle_.Get(), {x + 16, y + 12, x + pw - 16, y + 40}, white);
+        Text(subtitle, fSmall_.Get(), {x + 26 + TextWidth(title, fTitle_.Get()), y + 18, x + pw - 16, y + 36}, muted);
         pills_.clear();
         float px = x + 16;
         const float py = y + 46;
-        const std::pair<WatchScene, const char*> pills[] = {{WatchScene::Galaxy, "1  Galaxy"},
-                                                            {WatchScene::Neural, "2  Neural art"}};
-        for (const auto& [s, label] : pills) {
-            const D2D1_RECT_F r{px, py, px + 108, py + 24};
+        for (int i = 0; i < kWatchSceneCount; ++i) {
+            const auto s = static_cast<WatchScene>(i);
+            const D2D1_RECT_F r{px, py, px + pillW[i], py + 24};
             const bool on = s == scene_;
             Round(r, 12.0f, on ? white : D2D1_COLOR_F{1, 1, 1, 0.06f}, true);
             if (!on) {
                 Round(r, 12.0f, {1, 1, 1, 0.18f}, false);
             }
-            Text(label, fBold_.Get(), {r.left, r.top + 4, r.right, r.bottom}, on ? D2D1_COLOR_F{0.05f, 0.06f, 0.08f, 1}
-                                                                                  : white);
+            Text(kPillLabels[i], fBold_.Get(), {r.left, r.top + 4, r.right, r.bottom},
+                 on ? D2D1_COLOR_F{0.05f, 0.06f, 0.08f, 1} : white);
             pills_.push_back({r, s});
-            px += 116;
+            px += pillW[i] + 6.0f;
         }
         float ly = py + 26 + 10;
-        for (const auto& [s, c] : lines) {
-            Text(s, fBody_.Get(), {x + 16, ly, x + pw - 12, ly + lh}, c);
+        for (const auto& [line, c] : lines) {
+            Text(line, fBody_.Get(), {x + 16, ly, x + pw - 12, ly + lh}, c);
             ly += lh;
         }
         // Key help along the bottom.
-        const std::string keys =
-            galaxy ? "1 / 2  scene     + / \xE2\x88\x92  bodies     drag  rotate     wheel  zoom     Space  pause     R  restart"
-                     "     F11  full screen     Esc  close"
-                   : "1 / 2  scene     P  palette     N  new network     Space  pause     R  restart     F11  full screen"
-                     "     Esc  close";
-        Round({x, hDip - 40, std::min(wDip - 16, x + 900), hDip - 14}, 10.0f, panel, true);
-        Text(keys, fSmall_.Get(), {x + 14, hDip - 35, wDip - 16, hDip - 16}, muted);
+        const std::string help = "1 \xE2\x80\x93 7  scene     " + keys + "     F11  full screen     Esc  close";
+        const float helpW = std::min(wDip - 16, x + TextWidth(help, fSmall_.Get()) + 30.0f);
+        Round({x, hDip - 40, helpW, hDip - 14}, 10.0f, panel, true);
+        Text(help, fSmall_.Get(), {x + 14, hDip - 35, wDip - 16, hDip - 16}, muted);
         Text("ShaderScope \xC2\xB7 Socor Taytay IT", fSmall_.Get(), {wDip - 220, y + 4, wDip - 12, y + 22},
              {1, 1, 1, 0.35f});
         hud_->EndDraw();
+    }
+
+    float TextWidth(const std::string& s, IDWriteTextFormat* f) {
+        const std::wstring w = Widen(s);
+        ComPtr<IDWriteTextLayout> layout;
+        DWRITE_TEXT_METRICS m{};
+        if (FAILED(dwrite_->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), f, 4000.0f, 100.0f,
+                                             layout.Put())) ||
+            FAILED(layout->GetMetrics(&m))) {
+            return static_cast<float>(s.size()) * 7.0f;
+        }
+        return m.widthIncludingTrailingWhitespace;
     }
 
     static void FormatFlopsLocal(double fps, std::string& value, std::string& unit) {
@@ -1565,6 +1760,9 @@ private:
     bool haveLive_ = false;
     NvmlLive live_{};
     std::vector<Pill> pills_;
+    static constexpr int kExtraScenes = kWatchSceneCount - 2;
+    std::unique_ptr<watch::Scene> extra_[kExtraScenes];
+    std::string extraError_[kExtraScenes];
     std::string error_;
 };
 
@@ -1634,9 +1832,10 @@ LRESULT CALLBACK WatchProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
         SetCapture(wnd);
         if (v != nullptr) {
-            v->MouseDown(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            v->MouseDown(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_RBUTTONDOWN);
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -1645,6 +1844,7 @@ LRESULT CALLBACK WatchProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
         ReleaseCapture();
         if (v != nullptr) {
             v->MouseUp();
@@ -1683,6 +1883,20 @@ void WatchThread(AdapterInfo adapter, WatchScene scene) {
     if (wnd == nullptr) {
         CoUninitialize();
         return;
+    }
+    {
+        // Keep the window inside the work area on small screens (e.g. 1366 x 768).
+        RECT wr{};
+        GetWindowRect(wnd, &wr);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi)) {
+            const RECT& wa = mi.rcWork;
+            const LONG ww = std::min(wr.right - wr.left, wa.right - wa.left);
+            const LONG wh = std::min(wr.bottom - wr.top, wa.bottom - wa.top);
+            SetWindowPos(wnd, nullptr, wa.left + (wa.right - wa.left - ww) / 2, wa.top + (wa.bottom - wa.top - wh) / 2,
+                         ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     WindowState state;
     {
@@ -1783,12 +1997,16 @@ bool CaptureWatch(const AdapterInfo& adapter, WatchScene scene, const std::wstri
         viewer.Simulate(420); // the galaxies have met and thrown out tidal tails by then
         viewer.Frame(0);
         viewer.Frame(0);
-    } else {
+    } else if (scene == WatchScene::Neural) {
         viewer.SetNeuralTime(10.0);
         if (!viewer.Frame(0)) {
             why = viewer.Error();
             return false;
         }
+    } else {
+        viewer.Frame(0); // creates the scene
+        viewer.PrepareExtra();
+        viewer.Frame(0);
     }
     if (!viewer.SavePng(pngPath)) {
         why = "Could not save " + Narrow(pngPath.c_str());
@@ -1796,6 +2014,10 @@ bool CaptureWatch(const AdapterInfo& adapter, WatchScene scene, const std::wstri
     }
     if (scene == WatchScene::Neural && !viewer.NetError().empty()) {
         why = viewer.NetError(); // the PNG shows the reason too
+        return false;
+    }
+    if (!viewer.ExtraError().empty()) {
+        why = viewer.ExtraError();
         return false;
     }
     return true;

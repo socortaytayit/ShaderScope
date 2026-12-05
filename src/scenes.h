@@ -77,4 +77,74 @@ const Palette& PaletteAt(int index);
 std::uint16_t ToHalf(float f);
 float FromHalf(std::uint16_t h);
 
+// ---- AI learns to draw (network trained live) ----------------------------------------
+// Input: pixel position plus sin/cos at kLearnOctaves frequencies ("Fourier features"),
+// so a small network can learn sharp edges. Network: inputs -> 3 x 128 ReLU -> 3 sigmoid.
+constexpr unsigned kLearnOctaves = 10;
+constexpr unsigned kLearnInputs = 2 + 4 * kLearnOctaves; // 42
+constexpr unsigned kLearnWidth = 128;
+constexpr unsigned kLearnLayers = 4;
+// Features of one point (x in [-aspect, aspect], y in [-1, 1]); out has kLearnInputs values.
+void LearnFeatures(float x, float y, float* out);
+// Parameter layout: all weights and biases in one array; offsets of each tensor.
+struct LearnLayout {
+    unsigned in[kLearnLayers], out[kLearnLayers];
+    unsigned weight[kLearnLayers], bias[kLearnLayers]; // offsets into the parameter array
+    unsigned count;                                     // total parameters
+};
+LearnLayout MakeLearnLayout();
+// He-initialised weights, zero biases.
+std::vector<float> LearnInitialParameters(std::uint32_t seed);
+// FLOPs of one training step (forward + backward) for a batch.
+double LearnFlopsPerStep(unsigned batch);
+double LearnFlopsForward(unsigned rows);
+// Adam step size with bias correction for step t (1-based).
+float AdamStepSize(float lr, float beta1, float beta2, unsigned t);
+double Psnr(double mse); // dB for values in [0, 1]
+
+// ---- Water (particle fluid) ------------------------------------------------------------
+constexpr float kWaterWidth = 3.2f;
+constexpr float kWaterHeight = 1.8f;
+struct WaterSetup {
+    float spacing = 0;   // particle spacing
+    float radius = 0;    // interaction radius h (= 2 x spacing)
+    std::vector<std::array<float, 2>> pos;
+};
+// A block of water ("dam") on the left of the tank, about `particles` particles.
+WaterSetup MakeDamBreak(unsigned particles);
+
+// ---- Sand (falling-sand cellular automaton) ---------------------------------------------
+// Cell: 0 empty; low byte = material; bits 8.. = colour data. Updated in 2 x 2 blocks
+// (Margolus neighbourhood) so each block is independent: grains only swap places, so sand
+// is never created or destroyed.
+constexpr std::uint32_t kSandEmpty = 0;
+constexpr std::uint32_t kSandGrain = 1;
+constexpr std::uint32_t kSandWall = 2;
+inline std::uint32_t SandMaterial(std::uint32_t cell) { return cell & 0xFFu; }
+// The block rule, shared with the GPU shader: cells top-left, top-right, bottom-left,
+// bottom-right (y grows downward); `rnd` is any random 32-bit value.
+std::array<std::uint32_t, 4> SandBlock(std::array<std::uint32_t, 4> c, std::uint32_t rnd);
+std::uint32_t Hash32(std::uint32_t x);
+
+// ---- Cloth ---------------------------------------------------------------------------------
+// Each particle links to up to 12 neighbours: 4 structural, 4 shear, 4 bend.
+constexpr int kClothLinks = 12;
+struct ClothLink {
+    int dx, dy;
+};
+const std::array<ClothLink, kClothLinks>& ClothLinkOffsets();
+float ClothRestLength(int link, float spacing);
+constexpr float kClothTearStretch = 1.9f; // a link breaks when stretched beyond this
+
+// ---- Ray tracing --------------------------------------------------------------------------
+struct RtSphere {
+    float x, y, z, radius;
+    int material; // 0 diffuse, 1 mirror, 2 glass, 3 gold
+    float r, g, b;
+};
+// The animated scene at time t (seconds).
+std::vector<RtSphere> RtSpheres(double t);
+// Unit icosphere (radius 1): vertices xyz, triangle indices.
+void Icosphere(int subdivisions, std::vector<float>& vertices, std::vector<std::uint32_t>& indices);
+
 } // namespace ss::scenes

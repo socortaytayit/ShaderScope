@@ -1,6 +1,10 @@
 // ShaderScope — unit tests for the pure formatting helpers (ISO C++20, any platform).
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <vector>
 #include <string>
 
 #include "format.h"
@@ -191,6 +195,109 @@ int main() {
         Expect(near(CppnFlopsPerFrame(960, 540), 2.0 * 99840 * 960 * 540), "cppn flops per frame");
         Expect(std::string(PaletteAt(0).name) == "Nebula" && std::string(PaletteAt(-1).name) == "Ember",
                "palette wrap");
+    }
+
+    // Scenes added in 1.4.0.
+    {
+        using namespace ss::scenes;
+        // AI learns: features, parameter layout, initialisation, Adam, PSNR.
+        float f[kLearnInputs];
+        LearnFeatures(0.25f, -0.5f, f);
+        Expect(f[0] == 0.25f && f[1] == -0.5f, "learn features keep x, y");
+        Expect(std::fabs(f[2] - std::sin(0.5f * 3.14159265f * 0.25f)) < 1e-5f &&
+                   std::fabs(f[5] - std::cos(0.5f * 3.14159265f * -0.5f)) < 1e-5f,
+               "learn features octave 0");
+        Expect(std::fabs(f[kLearnInputs - 4] - std::sin(256.0f * 3.14159265f * 0.25f)) < 1e-3f, "learn features octave 9");
+        const LearnLayout l = MakeLearnLayout();
+        Expect(l.count == 42 * 128 + 128 + 2 * (128 * 128 + 128) + 128 * 3 + 3, "learn parameter count");
+        Expect(l.bias[3] + 3 == l.count && l.weight[1] == 42 * 128 + 128, "learn offsets");
+        const std::vector<float> p = LearnInitialParameters(5);
+        double sq = 0;
+        for (unsigned i = 0; i < 128 * 128; ++i) {
+            sq += static_cast<double>(p[l.weight[1] + i]) * p[l.weight[1] + i];
+        }
+        Expect(std::fabs(sq / (128 * 128) - 2.0 / 128) < 0.002, "learn He initialisation variance");
+        Expect(p[l.bias[0]] == 0.0f && p[l.bias[3] + 2] == 0.0f, "learn biases start at zero");
+        Expect(near(LearnFlopsForward(1), 2.0 * 38528), "learn forward flops");
+        Expect(std::fabs(AdamStepSize(1e-3f, 0.9f, 0.99f, 1) - 1e-3f * std::sqrt(0.01f) / 0.1f) < 1e-7f,
+               "adam bias correction step 1");
+        Expect(std::fabs(AdamStepSize(1e-3f, 0.9f, 0.99f, 100000) - 1e-3f) < 1e-6f, "adam step size converges to lr");
+        Expect(near(Psnr(0.001), 30.0) && Psnr(0) == 99.0, "psnr");
+
+        // Water: dam break layout.
+        const WaterSetup w = MakeDamBreak(20000);
+        Expect(w.pos.size() > 19000 && w.pos.size() < 21500, "water particle count near request");
+        Expect(near(w.radius, 2.0 * w.spacing), "water radius = 2 x spacing");
+        bool inside = true;
+        for (const auto& q : w.pos) {
+            inside = inside && q[0] > 0 && q[0] < kWaterWidth && q[1] > 0 && q[1] < kWaterHeight;
+        }
+        Expect(inside, "water starts inside the tank");
+
+        // Sand: the block rule only moves grains, never creates or destroys them, and walls stay.
+        bool conserved = true, wallsStay = true;
+        for (std::uint32_t pattern = 0; pattern < 81; ++pattern) {
+            std::array<std::uint32_t, 4> b{};
+            std::uint32_t x = pattern;
+            for (auto& cell : b) {
+                const std::uint32_t m = x % 3;
+                x /= 3;
+                cell = m == 0 ? kSandEmpty : m == 1 ? (kSandGrain | 0x1200u) : kSandWall;
+            }
+            for (std::uint32_t rnd = 0; rnd < 8; ++rnd) {
+                const auto o = SandBlock(b, rnd);
+                auto sb = b, so = o;
+                std::sort(sb.begin(), sb.end());
+                std::sort(so.begin(), so.end());
+                conserved = conserved && sb == so;
+                for (int i = 0; i < 4; ++i) {
+                    wallsStay = wallsStay && ((b[i] == kSandWall) == (o[i] == kSandWall));
+                }
+            }
+        }
+        Expect(conserved, "sand: grains are conserved in every block");
+        Expect(wallsStay, "sand: walls never move");
+        const auto fall = SandBlock({kSandGrain, kSandEmpty, kSandEmpty, kSandEmpty}, 0);
+        Expect(fall[0] == kSandEmpty && fall[2] == kSandGrain, "sand: a grain falls");
+        const auto slide = SandBlock({kSandGrain, kSandEmpty, kSandWall, kSandEmpty}, 2);
+        Expect(slide[3] == kSandGrain && slide[0] == kSandEmpty, "sand: a grain slides off a support");
+        const auto rest = SandBlock({kSandGrain, kSandEmpty, kSandWall, kSandEmpty}, 0);
+        Expect(rest[0] == kSandGrain, "sand: sometimes a grain stays (pile angle)");
+        Expect(Hash32(1) != Hash32(2) && Hash32(0) == Hash32(0), "hash");
+
+        // Cloth links come in opposite pairs.
+        bool pairs = true;
+        for (int k = 0; k < kClothLinks; ++k) {
+            const ClothLink a = ClothLinkOffsets()[static_cast<std::size_t>(k)];
+            const ClothLink b = ClothLinkOffsets()[static_cast<std::size_t>(k ^ 1)];
+            pairs = pairs && a.dx == -b.dx && a.dy == -b.dy;
+        }
+        Expect(pairs, "cloth links pair with their opposite");
+        Expect(near(ClothRestLength(4, 0.1f), 0.1414214) && near(ClothRestLength(8, 0.1f), 0.2), "cloth rest lengths");
+
+        // Ray tracing: geometry and an animation without overlapping spheres.
+        std::vector<float> verts;
+        std::vector<std::uint32_t> idx;
+        Icosphere(3, verts, idx);
+        Expect(idx.size() == 1280 * 3 && verts.size() == 642 * 3, "icosphere 3 subdivisions");
+        bool unit = true;
+        for (std::size_t i = 0; i < verts.size(); i += 3) {
+            unit = unit && std::fabs(verts[i] * verts[i] + verts[i + 1] * verts[i + 1] + verts[i + 2] * verts[i + 2] - 1) < 1e-5f;
+        }
+        Expect(unit, "icosphere vertices on the unit sphere");
+        bool apart = true, aboveFloor = true;
+        for (double t = 0; t < 60; t += 0.37) {
+            const auto sp = RtSpheres(t);
+            for (std::size_t i = 0; i < sp.size(); ++i) {
+                aboveFloor = aboveFloor && sp[i].y - sp[i].radius >= -1e-4f;
+                for (std::size_t j = i + 1; j < sp.size(); ++j) {
+                    const float dx = sp[i].x - sp[j].x, dy = sp[i].y - sp[j].y, dz = sp[i].z - sp[j].z;
+                    apart = apart && std::sqrt(dx * dx + dy * dy + dz * dz) > sp[i].radius + sp[j].radius;
+                }
+            }
+        }
+        Expect(apart, "ray-traced spheres never overlap");
+        Expect(aboveFloor, "ray-traced spheres stay above the floor");
     }
 
     // Report layout.

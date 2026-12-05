@@ -4,6 +4,7 @@
 //                drawn as glowing particles.
 //   Neural art : every pixel computed by a small neural network (8 GEMMs per frame,
 //                FP16, DirectML, Tensor cores where the GPU has them).
+//   AI learns, Water, Sand, Ray tracing, Cloth: see watch_scene.h and scene_*.cpp.
 #pragma once
 
 #include <string>
@@ -12,7 +13,8 @@
 
 namespace ss {
 
-enum class WatchScene { Galaxy = 0, Neural = 1 };
+enum class WatchScene { Galaxy = 0, Neural = 1, Learn = 2, Water = 3, Sand = 4, RayTracing = 5, Cloth = 6 };
+constexpr int kWatchSceneCount = 7;
 
 // Opens the Watch window on its own thread (or brings it forward and switches scene).
 void OpenWatch(const AdapterInfo& adapter, WatchScene scene);

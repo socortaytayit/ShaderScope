@@ -29,18 +29,22 @@ Values are coloured: green = supported, red = not supported, grey = not reported
 
 ### Watch window
 
-**Watch it live** on the Benchmark tab opens a separate window with two real-time scenes and a
-HUD with FPS, GPU time per frame, TFLOPS, GPU clock, watts, temperature and load:
+**Watch it live** on the Benchmark tab opens a separate window with seven real-time scenes
+(keys `1`-`7` or the pills at the top) and a HUD with FPS, GPU time, throughput, GPU clock,
+watts, temperature and load:
 
-* **Galaxy** (physics): two disk galaxies collide, merge and throw out tidal tails. Every body
-  pulls on every other body each step, using the same tiled N-body kernel as the benchmark
-  (Direct3D 11 compute), drawn as glowing particles. 32,768 bodies by default (`+`/`-`: 4,096
-  to 131,072), drag to rotate, mouse wheel to zoom.
-* **Neural art** (AI): a small neural network (8 inputs, 7 layers of 128, 4 outputs) computes
-  every pixel, about 100 GFLOP per frame in FP16 matrix multiplies through DirectML, on Tensor
-  cores where the GPU has them. `P` changes the palette, `N` makes a new network.
+| # | Scene | What runs on the GPU |
+|---|---|---|
+| 1 | **Galaxy** | Two disk galaxies collide: all-pairs N-body gravity with the benchmark's kernel (D3D11 compute), 4,096-131,072 bodies (`+`/`-`), drag to rotate, wheel to zoom |
+| 2 | **Neural art** | A neural network (8 -> 7 x 128 -> 4) computes every pixel, ~100 GFLOP per frame, FP16 through DirectML on Tensor cores; `P` palette, `N` new network |
+| 3 | **AI learns** | A network (42 -> 3 x 128 -> 3, ReLU) is trained live to redraw a picture from pixel positions: forward and backward matrix multiplies and the Adam optimiser in compute shaders; PSNR curve, target inset; `+`/`-` training speed, `N` next picture |
+| 4 | **Water** | Particle fluid (double-density relaxation) with a GPU neighbour grid (count, prefix sum, scatter); drag to stir, arrow keys tilt the tank |
+| 5 | **Sand** | Falling-sand cellular automaton in 2 x 2 blocks; drag pours sand, right-drag builds walls, `E` eraser, `C` clear |
+| 6 | **Ray tracing** | Mirror, glass, gold and painted spheres with shadows, reflections and refraction: DirectX Raytracing 1.1 inline ray queries (RT cores), acceleration structure rebuilt every frame; `B` bounces, drag/wheel camera. Needs DXR 1.1 (e.g. GeForce RTX, Radeon RX 6000+, Arc) |
+| 7 | **Cloth** | A flag in gusting wind, position-based dynamics with structural, shear and bend links; drag pulls it, right-drag cuts it, `W` wind, `T` tearing |
 
-Keys: `1`/`2` scene, `Space` pause, `R` restart, `F11` full screen, `Esc` close.
+`Space` pauses, `R` restarts, `F11` is full screen, `Esc` closes. The ray-tracing shader is
+compiled at run time by the bundled DirectX Shader Compiler (`dxcompiler.dll`, `dxil.dll`).
 
 Windows has no live counter for Tensor-core activity, so ShaderScope shows Tensor use through
 the FP16 vs FP32 matrix-multiply speed-up in the Benchmark tab.
@@ -57,7 +61,7 @@ Command line:
 |---|---|
 | `--report <file>` | Write a text report of every GPU and exit |
 | `--benchmark <file>` | Run the benchmarks on every GPU, write the results and exit |
-| `--capture <folder>` | Save a PNG of every tab and exit (with `--with-benchmark`, also one of each Watch scene) |
+| `--capture <folder>` | Save a PNG of every tab and exit (with `--with-benchmark`, also one of each of the 7 Watch scenes) |
 | `--with-benchmark` | With `--capture`: run the benchmark first |
 | `--gpu <n>` | Start on adapter *n* (0 = first) |
 | `--include-software` | Also list the WARP software adapter |

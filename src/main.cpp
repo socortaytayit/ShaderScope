@@ -274,6 +274,7 @@ enum HitId {
     kHitSaveBench = 7,
     kHitWatchGalaxy = 8,
     kHitWatchNeural = 9,
+    kHitWatchLast = 14, // kHitWatchGalaxy + scene index, 7 scenes
     kHitTab0 = 100,
 };
 
@@ -1028,22 +1029,38 @@ float BenchmarkView(Painter& p, float x, float y, float w) {
     // Live visualisations in their own window.
     {
         const std::wstring text =
-            L"See the work being done: a galaxy collision computed with the same N-body gravity math as the "
-            L"physics test, and art painted pixel by pixel by a neural network running through DirectML on "
-            L"Tensor cores. Live FPS, GPU time, TFLOPS, clock and watts.";
+            L"See the GPU at work in its own window: a galaxy collision with the same N-body math as the physics "
+            L"test, neural-network art on Tensor cores, a network learning to draw, water, sand, cloth and real-time "
+            L"ray tracing. Live FPS, GPU time, throughput, clock and watts.";
+        static const wchar_t* const kLabels[ss::kWatchSceneCount] = {L"Galaxy",     L"Neural art", L"AI learns",
+                                                                     L"Water",      L"Sand",       L"Ray tracing",
+                                                                     L"Cloth"};
         const float textH = p.Measure(text, F12W, w - 2 * in).height;
-        const float h = in + 28.0f + textH + 14.0f + 34.0f + in;
+        // Buttons flow left to right and wrap.
+        float bx = 0, rowsH = 34.0f;
+        float bw[ss::kWatchSceneCount];
+        for (int i = 0; i < ss::kWatchSceneCount; ++i) {
+            bw[i] = p.Measure(kLabels[i], F12B).width + 32.0f;
+            if (bx > 0 && bx + bw[i] > w - 2 * in) {
+                bx = 0;
+                rowsH += 42.0f;
+            }
+            bx += bw[i] + 8.0f;
+        }
+        const float h = in + 28.0f + textH + 14.0f + rowsH + in;
         if (p.Drawing()) {
             p.Card(Rect(x, cy, w, h), 14.0f);
             CardTitle(p, x + in, cy + in, w - 2 * in, "Watch it live");
             WrappedText(p, x + in, cy + in + 28.0f, w - 2 * in, text, kMuted);
-            const float by = cy + in + 28.0f + textH + 14.0f;
-            const wchar_t* g = L"Galaxy (physics)";
-            const wchar_t* n = L"Neural art (AI)";
-            const float gw = p.Measure(g, F12B).width + 36.0f;
-            const float nw = p.Measure(n, F12B).width + 36.0f;
-            Button(p, Rect(x + in, by, gw, 34.0f), g, kHitWatchGalaxy, false);
-            Button(p, Rect(x + in + gw + 8.0f, by, nw, 34.0f), n, kHitWatchNeural, false);
+            float px = 0, py = cy + in + 28.0f + textH + 14.0f;
+            for (int i = 0; i < ss::kWatchSceneCount; ++i) {
+                if (px > 0 && px + bw[i] > w - 2 * in) {
+                    px = 0;
+                    py += 42.0f;
+                }
+                Button(p, Rect(x + in + px, py, bw[i], 34.0f), kLabels[i], kHitWatchGalaxy + i, false);
+                px += bw[i] + 8.0f;
+            }
         }
         cy += h + 10.0f;
     }
@@ -1682,8 +1699,13 @@ void OnClick(int id) {
         break;
     case kHitWatchGalaxy:
     case kHitWatchNeural:
+    case kHitWatchGalaxy + 2:
+    case kHitWatchGalaxy + 3:
+    case kHitWatchGalaxy + 4:
+    case kHitWatchGalaxy + 5:
+    case kHitWatchLast:
         if (const AdapterInfo* a = CurrentAdapter(); a != nullptr) {
-            ss::OpenWatch(*a, id == kHitWatchGalaxy ? ss::WatchScene::Galaxy : ss::WatchScene::Neural);
+            ss::OpenWatch(*a, static_cast<ss::WatchScene>(id - kHitWatchGalaxy));
         }
         break;
     case kHitSaveBench: {
@@ -1724,6 +1746,23 @@ void OnClick(int id) {
     }
 }
 
+// Fits a window rectangle inside the work area (screen minus taskbar) of the monitor it is
+// mostly on: shrinks it if needed and moves it fully on screen. For small screens such as
+// 1366x768, where the default 860-DIP height would run under the taskbar.
+RECT FitToWorkArea(RECT r) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi)) {
+        return r;
+    }
+    const RECT& wa = mi.rcWork;
+    const LONG w = std::min(r.right - r.left, wa.right - wa.left);
+    const LONG h = std::min(r.bottom - r.top, wa.bottom - wa.top);
+    LONG x = std::clamp(r.left, wa.left, wa.right - w);
+    LONG y = std::clamp(r.top, wa.top, wa.bottom - h);
+    return RECT{x, y, x + w, y + h};
+}
+
 LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -1740,13 +1779,20 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
         mm->ptMinTrackSize = {MulDiv(520, static_cast<int>(g_app.dpi), 96), MulDiv(560, static_cast<int>(g_app.dpi), 96)};
+        // Never require more than the screen offers (small screens, high scaling).
+        MONITORINFO mi{};
+        mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            mm->ptMinTrackSize.x = std::min(mm->ptMinTrackSize.x, mi.rcWork.right - mi.rcWork.left);
+            mm->ptMinTrackSize.y = std::min(mm->ptMinTrackSize.y, mi.rcWork.bottom - mi.rcWork.top);
+        }
         return 0;
     }
     case WM_DPICHANGED: {
         g_app.dpi = HIWORD(wp);
         g_app.rt.Reset();
-        const RECT* r = reinterpret_cast<const RECT*>(lp);
-        SetWindowPos(wnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        const RECT r = FitToWorkArea(*reinterpret_cast<const RECT*>(lp));
+        SetWindowPos(wnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_ERASEBKGND:
@@ -1930,8 +1976,11 @@ int RunCapture(const std::wstring& folder, bool withBenchmark) {
     int expected = static_cast<int>(g_app.tabs.size());
     if (withBenchmark && CurrentAdapter() != nullptr) {
         // The Watch window's two scenes, rendered offscreen; reasons for failures go to a text file.
-        const std::pair<ss::WatchScene, const wchar_t*> scenes[] = {{ss::WatchScene::Galaxy, L"Watch-Galaxy"},
-                                                                    {ss::WatchScene::Neural, L"Watch-Neural-art"}};
+        const std::pair<ss::WatchScene, const wchar_t*> scenes[] = {
+            {ss::WatchScene::Galaxy, L"Watch-Galaxy"},        {ss::WatchScene::Neural, L"Watch-Neural-art"},
+            {ss::WatchScene::Learn, L"Watch-AI-learns"},      {ss::WatchScene::Water, L"Watch-Water"},
+            {ss::WatchScene::Sand, L"Watch-Sand"},            {ss::WatchScene::RayTracing, L"Watch-Ray-tracing"},
+            {ss::WatchScene::Cloth, L"Watch-Cloth"}};
         std::string errors;
         for (const auto& [scene, label] : scenes) {
             ++expected;
@@ -2015,6 +2064,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     if (wnd == nullptr) {
         CoUninitialize();
         return 1;
+    }
+    {
+        RECT r{};
+        GetWindowRect(wnd, &r);
+        const RECT fit = FitToWorkArea(r);
+        SetWindowPos(wnd, nullptr, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
     const BOOL dark = TRUE;
     constexpr DWORD kUseImmersiveDarkMode = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE
